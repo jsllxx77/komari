@@ -93,8 +93,15 @@ func Login(c *gin.Context) {
 		return
 	}
 
+	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
 	uuid, success := accounts.CheckPassword(data.Username, data.Password)
 	if !success {
+		// 用户名来自未认证请求，截断后再写入审计日志。
+		msg := fmt.Sprintf("Login failed (password): username=%s, reason=invalid credentials", auditlog.Truncate(data.Username, 64))
+		if ua != "" {
+			msg += ", ua=" + ua
+		}
+		auditlog.Log(clientIP, "", msg, "warn")
 		recordLoginFailure(res, clientIP, data.Username, now)
 		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
@@ -106,6 +113,7 @@ func Login(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to load account")
 		return
 	}
+	userLabel := auditlog.FormatUser(user.Username, uuid)
 	twoFAVerified := false
 	if user.TwoFactor != "" { // 开启了2FA
 		if data.TwoFa == "" {
@@ -122,6 +130,11 @@ func Login(c *gin.Context) {
 			return
 		}
 		if verifyErr != nil || !ok {
+			msg := fmt.Sprintf("Login failed (password): user=%s, reason=invalid 2FA code", userLabel)
+			if ua != "" {
+				msg += ", ua=" + ua
+			}
+			auditlog.Log(clientIP, uuid, msg, "warn")
 			recordLoginFailure(res, clientIP, data.Username, now)
 			api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
 			return
@@ -143,7 +156,11 @@ func Login(c *gin.Context) {
 	}
 	loginAttempts.ConfirmSuccess(res, now)
 	setSessionCookie(c, session, sessionCookieMaxAge)
-	auditlog.Log(clientIP, uuid, "logged in (password)", "login")
+	msg := fmt.Sprintf("Logged in (password): user=%s, 2fa=%t", userLabel, twoFAVerified)
+	if ua != "" {
+		msg += ", ua=" + ua
+	}
+	auditlog.Log(clientIP, uuid, msg, "login")
 	// 只通过 HttpOnly cookie 下发会话，响应体不再包含明文 session_token。
 	api.RespondSuccess(c, nil)
 }
@@ -208,8 +225,18 @@ func sharedLimiterKey(clientIP, remoteAddr string) bool {
 
 func Logout(c *gin.Context) {
 	session, _ := c.Cookie("session_token")
+	actorUUID := ""
+	msg := "Logged out"
+	if session != "" {
+		if user, err := accounts.GetUserBySession(session); err == nil {
+			actorUUID = user.UUID
+			msg = fmt.Sprintf("Logged out: user=%s, session=%s", auditlog.FormatUser(user.Username, user.UUID), auditlog.MaskToken(session))
+		} else {
+			msg = fmt.Sprintf("Logged out: session=%s", auditlog.MaskToken(session))
+		}
+	}
 	accounts.DeleteSession(session)
 	setSessionCookie(c, "", -1)
-	auditlog.Log(c.ClientIP(), "", "logged out", "logout")
+	auditlog.Log(c.ClientIP(), actorUUID, msg, "logout")
 	c.Redirect(302, "/")
 }

@@ -3,6 +3,7 @@ package public
 import (
 	"crypto/subtle"
 	"fmt"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
@@ -91,7 +92,7 @@ func OAuthCallback(c *gin.Context) {
 	}
 
 	// ID作为SSO ID
-	sso_id := fmt.Sprintf("%s_%s", oauth.CurrentProvider().GetName(), oidcUser.UserId)
+	sso_id := fmt.Sprintf("%s_%s", providerName, oidcUser.UserId)
 
 	// 绑定流程：意图来自服务端记录，并且当前会话必须仍是这个账号。
 	if intent.Kind == oauthIntentBind {
@@ -105,7 +106,12 @@ func OAuthCallback(c *gin.Context) {
 			c.JSON(500, gin.H{"status": "error", "message": "Binding failed"})
 			return
 		}
-		auditlog.Log(c.ClientIP(), account.UUID, "bound external account (OAuth)"+fmt.Sprintf(",sso_id: %s", sso_id), "login")
+		auditlog.Log(
+			c.ClientIP(),
+			account.UUID,
+			fmt.Sprintf("Bound external account (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(account.Username, account.UUID), providerName, sso_id),
+			"login",
+		)
 		c.Redirect(302, "/admin/dashboard")
 		return
 	}
@@ -113,6 +119,12 @@ func OAuthCallback(c *gin.Context) {
 	// 尝试获取用户
 	user, err := accounts.GetUserBySSO(sso_id)
 	if err != nil {
+		auditlog.Log(
+			c.ClientIP(),
+			"",
+			fmt.Sprintf("OAuth login failed: provider=%s, sso_id=%s, reason=account not bound", providerName, sso_id),
+			"warn",
+		)
 		c.JSON(401, gin.H{
 			"status":  "error",
 			"message": "please log in and bind your external account first.",
@@ -135,6 +147,11 @@ func OAuthCallback(c *gin.Context) {
 
 	// 设置cookie并返回
 	setSessionCookie(c, session, sessionCookieMaxAge)
-	auditlog.Log(c.ClientIP(), user.UUID, "logged in (OAuth)", "login")
+	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
+	msg := fmt.Sprintf("Logged in (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(user.Username, user.UUID), providerName, sso_id)
+	if ua != "" {
+		msg += ", ua=" + ua
+	}
+	auditlog.Log(c.ClientIP(), user.UUID, msg, "login")
 	c.Redirect(302, "/admin/dashboard")
 }
