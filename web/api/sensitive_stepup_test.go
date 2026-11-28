@@ -1,28 +1,17 @@
 package api
 
 import (
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/pquerna/otp/totp"
 )
 
-func TestMain(m *testing.M) {
-	flags.DatabaseType = flags.DatabaseTypeSQLite
-	flags.DatabaseFile = "file:web_api_sensitive_test?mode=memory&cache=shared"
-
-	db := dbcore.GetDBInstance()
-	if sqlDB, err := db.DB(); err == nil {
-		sqlDB.SetMaxOpenConns(1)
-	}
-	os.Exit(m.Run())
-}
+// TestMain（共享内存 SQLite）定义在 principal_test.go 中。
 
 const stepUpTestSecret = "JBSWY3DPEHPK3PXP"
 

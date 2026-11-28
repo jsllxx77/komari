@@ -7,7 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dop251/goja"
+	"github.com/Calcium-Ion/moejs"
+	"github.com/komari-monitor/komari/pkg/jsruntime/native"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -48,7 +49,7 @@ func validatePluginMethodName(method string) error {
 // plugin manifest lists it in public_rpc, in which case anonymous visitors may
 // call it. The method name may not use a built-in namespace (admin:, common:,
 // guest:, rpc:, client:).
-func (m *Manager) registerRPC(short, method string, handler goja.Callable) error {
+func (m *Manager) registerRPC(short, method string, handler moejs.Value) error {
 	method = strings.TrimSpace(method)
 	if err := validatePluginMethodName(method); err != nil {
 		return err
@@ -61,7 +62,7 @@ func (m *Manager) registerRPC(short, method string, handler goja.Callable) error
 	}
 	inst.mu.Lock()
 	if inst.rpcMethods == nil {
-		inst.rpcMethods = make(map[string]goja.Callable)
+		inst.rpcMethods = make(map[string]moejs.Value)
 	}
 	if _, exists := inst.rpcMethods[method]; exists {
 		inst.mu.Unlock()
@@ -107,26 +108,26 @@ func (m *Manager) rpcHandler(short, method string) rpc.Handler {
 		host := inst.host
 		alive := inst.runtime != nil
 		inst.mu.RUnlock()
-		if !alive || handler == nil || host == nil {
+		if !alive || handler.IsUndefined() || host == nil {
 			return nil, &rpc.JsonRpcError{Code: rpc.MethodNotFound, Message: "method not found", Data: method}
 		}
 
 		resultCh := make(chan any, 1)
 		errCh := make(chan *rpc.JsonRpcError, 1)
 		meta := rpc.MetaFromContext(ctx)
-		queued := host.RunOnLoop(func(vm *goja.Runtime) {
+		queued := host.RunOnLoop(func(vm *moejs.Runtime) {
 			_ = host.RunJob(vm, "plugin rpc "+method, func() error {
-				params := vm.ToValue(req.Params)
-				if params == nil {
-					params = goja.Null()
+				params := native.From(vm, req.Params)
+				if params.IsUndefined() {
+					params = moejs.Null()
 				}
 				callCtx := newRPCCallContext(vm, meta)
-				value, callErr := handler(goja.Undefined(), params, callCtx)
+				value, callErr := vm.CallFunction(handler, moejs.Undefined(), params, callCtx)
 				if callErr != nil {
 					errCh <- jsErrorToRPCError(vm, callErr)
 					return nil // error is captured, do not double-report
 				}
-				exported, exportErr := exportJSValue(value)
+				exported, exportErr := exportJSValue(vm, value)
 				if exportErr != nil {
 					errCh <- &rpc.JsonRpcError{Code: rpc.InternalError, Message: exportErr.Error()}
 					return nil
@@ -159,7 +160,7 @@ func (m *Manager) rpcHandler(short, method string) rpc.Handler {
 // The object reflects the authenticated caller of the current request. It is
 // frozen so a plugin cannot tamper with the identity it was authorized with;
 // plugins should treat it as an immutable snapshot.
-func newRPCCallContext(vm *goja.Runtime, meta *rpc.ContextMeta) *goja.Object {
+func newRPCCallContext(vm *moejs.Runtime, meta *rpc.ContextMeta) moejs.Value {
 	role := rpc.RoleGuest
 	userUUID := ""
 	clientUUID := ""
@@ -180,61 +181,63 @@ func newRPCCallContext(vm *goja.Runtime, meta *rpc.ContextMeta) *goja.Object {
 			clientUUID = meta.ClientUUID
 		}
 	}
-	obj := vm.NewObject()
-	_ = obj.Set("role", role)
-	_ = obj.Set("userUUID", userUUID)
-	_ = obj.Set("clientUUID", clientUUID)
-	_ = obj.Set("isAPIKey", isAPIKey)
+	obj := native.From(vm, map[string]any{
+		"role":       role,
+		"userUUID":   userUUID,
+		"clientUUID": clientUUID,
+		"isAPIKey":   isAPIKey,
+	})
 	freezeJSObject(vm, obj)
 	return obj
 }
 
 // freezeJSObject freezes obj through the runtime's Object.freeze when the
 // built-in is available, making the call-context snapshot read-only.
-func freezeJSObject(vm *goja.Runtime, obj *goja.Object) {
-	ctor := vm.Get("Object")
-	if ctor == nil || goja.IsUndefined(ctor) || goja.IsNull(ctor) {
-		return
-	}
-	freeze, ok := goja.AssertFunction(ctor.ToObject(vm).Get("freeze"))
+func freezeJSObject(vm *moejs.Runtime, obj moejs.Value) {
+	ctor, ok := native.AsObject(native.Global(vm, "Object"))
 	if !ok {
 		return
 	}
-	_, _ = freeze(goja.Undefined(), obj)
+	freeze, ok := native.Callable(native.Get(vm, ctor, "freeze"))
+	if !ok {
+		return
+	}
+	_, _ = vm.CallFunction(freeze, moejs.Undefined(), obj)
 }
 
-// exportJSValue exports a goja value into a JSON-RPC result. Circular
+// exportJSValue exports a native JavaScript value into a JSON-RPC result. Circular
 // structures and other export failures become an error instead of panicking
 // inside the event loop.
-func exportJSValue(value goja.Value) (result any, err error) {
+func exportJSValue(vm *moejs.Runtime, value moejs.Value) (result any, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			result = nil
 			err = fmt.Errorf("export JavaScript value: %v", recovered)
 		}
 	}()
-	return value.Export(), nil
+	return vm.ToGo(value)
 }
 
 // jsErrorToRPCError converts a thrown JavaScript error into a JSON-RPC error,
 // honoring optional code/data properties.
-func jsErrorToRPCError(vm *goja.Runtime, err error) *rpc.JsonRpcError {
+func jsErrorToRPCError(vm *moejs.Runtime, err error) *rpc.JsonRpcError {
 	code := rpc.InternalError
 	message := err.Error()
 	var data any
-	var exception *goja.Exception
+	var exception *moejs.Exception
 	if errors.As(err, &exception) {
-		if obj, ok := exception.Value().(*goja.Object); ok {
-			if value := obj.Get("code"); value != nil && !goja.IsUndefined(value) {
-				if n := value.ToInteger(); n != 0 {
+		if exception.Value.IsObject() {
+			obj := exception.Value.AsObject()
+			if value := native.Get(vm, obj, "code"); !value.IsUndefined() {
+				if n := native.Int(vm, value); n != 0 {
 					code = int(n)
 				}
 			}
-			if value := obj.Get("message"); value != nil && !goja.IsUndefined(value) && value.String() != "" {
-				message = value.String()
+			if value := native.Get(vm, obj, "message"); !value.IsUndefined() && native.String(vm, value) != "" {
+				message = native.String(vm, value)
 			}
-			if value := obj.Get("data"); value != nil && !goja.IsUndefined(value) {
-				if exported, exportErr := exportJSValue(value); exportErr == nil {
+			if value := native.Get(vm, obj, "data"); !value.IsUndefined() {
+				if exported, exportErr := exportJSValue(vm, value); exportErr == nil {
 					data = exported
 				}
 			}

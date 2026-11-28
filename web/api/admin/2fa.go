@@ -95,7 +95,7 @@ func Enable2FA(c *gin.Context) {
 			auditlog.Log(c.ClientIP(), uuid, "failed to revoke other sessions after enabling 2FA: "+err.Error(), "warn")
 		}
 	}
-	auditlog.Log(c.ClientIP(), uuid, "enabled 2FA", "security")
+	auditlog.Log(c.ClientIP(), uuid, "2FA enabled: user="+auditlog.FormatUserUUID(uuid), "security")
 	api.RespondSuccess(c, "2FA enabled successfully")
 }
 
@@ -109,7 +109,7 @@ func Disable2FA(c *gin.Context) {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to disable 2FA: "+err.Error())
 		return
 	}
-	auditlog.Log(c.ClientIP(), uuid, "disabled 2FA", "security")
+	auditlog.Log(c.ClientIP(), uuid, "2FA disabled: user="+auditlog.FormatUserUUID(uuid), "security")
 	api.RespondSuccess(c, "")
 }
 

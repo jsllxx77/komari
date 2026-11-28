@@ -8,6 +8,7 @@ import (
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/trafficledger"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
 )
@@ -22,7 +23,7 @@ func GetClients(c *gin.Context) {
 		return
 	}
 	// Upgrade the HTTP connection to a WebSocket connection
-	conn, err := UpgradeSafeConn(c)
+	conn, err := UpgradeSafeConn(c, EnableWebSocketCompression)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
 		return
@@ -31,18 +32,10 @@ func GetClients(c *gin.Context) {
 	// 该端点无需认证，客户端只会发送 "get" / "get <uuid>" 这类短消息。
 	conn.GetConn().SetReadLimit(maxClientsMessageSize)
 
-	// 初始化用户信息
-	var (
-		isLogin    = false
-		hiddenMap  = map[string]bool{}
-		session, _ = c.Cookie("session_token")
-	)
-
-	// 登录状态检查
+	session, _ := c.Cookie("session_token")
 	_, err = accounts.GetUserBySession(session)
-	if err == nil {
-		isLogin = true
-	}
+	isLogin := err == nil
+	hiddenMap := map[string]bool{}
 
 	// 仅在未登录时需要 Hidden 信息做过滤
 	if !isLogin {
@@ -56,13 +49,10 @@ func GetClients(c *gin.Context) {
 
 	// 请求
 	for {
-		var resp struct {
+		resp := struct {
 			Online []string             `json:"online"` // 已建立连接的客户端uuid列表
 			Data   map[string]v2.Report `json:"data"`   // 最后上报的数据
-		}
-
-		resp.Online = []string{}
-		resp.Data = map[string]v2.Report{}
+		}{Online: []string{}, Data: map[string]v2.Report{}}
 
 		_, data, err := conn.ReadMessage()
 		if err != nil {
@@ -101,14 +91,16 @@ func GetClients(c *gin.Context) {
 			}
 
 			report.UUID = "" // 不暴露 uuid
+			traffic := trafficledger.ResolveDisplay(key, report.Network.TotalUp, report.Network.TotalDown)
+			report.Network.TotalUp = traffic.Up
+			report.Network.TotalDown = traffic.Down
 			if report.CPU.Usage == 0 {
 				report.CPU.Usage = 0.01
 			}
 			resp.Data[key] = *report
 		}
 
-		err = conn.WriteJSON(gin.H{"status": "success", "data": resp})
-		if err != nil {
+		if err := conn.WriteJSON(gin.H{"status": "success", "data": resp}); err != nil {
 			return
 		}
 	}
