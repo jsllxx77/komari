@@ -20,6 +20,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # web/public embeds the default frontend, which is built from komari-web
+      # and never committed, so a clean checkout does not compile. Tests only
+      # need a minimal archive that contains a non-empty index.html.
+      - name: Prepare placeholder frontend
+        run: |
+          set -euo pipefail
+          mkdir -p web/public/defaultTheme /tmp/komari-dist
+          printf '<!doctype html><html><head><meta charset="utf-8"><title>Komari</title></head><body><div id="root"></div></body></html>\n' > /tmp/komari-dist/index.html
+          tar -cf /tmp/komari-dist.tar -C /tmp/komari-dist .
+          zstd -19 -q -f /tmp/komari-dist.tar -o web/public/defaultTheme/dist.tar.zst
+          printf '%s\n' '{"name":"Komari Monitor","short":"default","description":"A simple server monitor tool.","version":"dev","author":"Komari","url":"https://github.com/komari-monitor/komari","preview":"","configuration":{}}' > web/public/defaultTheme/komari-theme.json
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
