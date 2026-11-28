@@ -13,6 +13,7 @@ import (
 	"github.com/komari-monitor/komari/pkg/jsruntime/require"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -720,13 +721,23 @@ func fsMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileM
 			return fallback
 		}
 	}
-	if text, ok := native.Export(vm, value).(string); ok {
-		mode, err := strconv.ParseUint(text, 8, 32)
-		if err == nil {
+	switch value.Type() {
+	case engine.TypeNumber:
+		number := value.AsNumber()
+		if math.IsNaN(number) || number < 0 || number > math.MaxUint32 {
+			return fallback
+		}
+		return os.FileMode(uint32(number))
+	case engine.TypeString:
+		// Node accepts an octal string as a mode. Any other string carries no
+		// mode: writeFile/appendFile take an encoding such as "utf8" in the
+		// same position, and treating it as mode 0 would create files that
+		// nobody but root can read back.
+		if mode, err := strconv.ParseUint(native.String(vm, value), 8, 32); err == nil {
 			return os.FileMode(mode)
 		}
 	}
-	return os.FileMode(native.Int(vm, value))
+	return fallback
 }
 func fsAccessMode(vm *moejs.Runtime, value moejs.Value) int {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
