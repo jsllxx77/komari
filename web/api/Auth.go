@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"crypto/subtle"
-	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,10 +11,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
-	"gorm.io/gorm"
 )
 
 const (
@@ -167,8 +164,7 @@ func hasTempAccess(c *gin.Context) bool {
 }
 
 func extractClientToken(c *gin.Context) string {
-	token := c.Query("token")
-	if token != "" {
+	if token := c.Query("token"); token != "" {
 		return token
 	}
 	// rpc2 约定:agent 经 ?Authorization=<token> 传入 client token。
@@ -206,28 +202,9 @@ type prefixedBody struct {
 	io.Closer
 }
 
-func checkTokenAndGetUUID(token string) (string, error) {
-	uuid, err := clients.GetClientUUIDByToken(token)
-
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	if err == gorm.ErrRecordNotFound {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	return uuid, nil
-}
-
 func isApiKeyValid(apiKey string) bool {
 	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey, "")
-	if err != nil {
-		return false
-	}
-
-	if apiKeyConfig == "" || len(apiKeyConfig) < 12 {
+	if err != nil || len(apiKeyConfig) < 12 {
 		return false
 	}
 	// Constant-time comparison: a byte-by-byte == would leak the shared prefix
