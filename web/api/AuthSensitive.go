@@ -5,10 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
@@ -16,48 +17,58 @@ import (
 	logger "github.com/komari-monitor/komari/utils/log"
 )
 
-// max2FACodeBodyPeek 是查找验证码时允许预读的请求体上限。
-// 该中间件在需要敏感操作二次验证的请求上运行，不能无上限地缓冲请求体。
-const max2FACodeBodyPeek = 64 << 10
+// Sensitive2FAOptions configures step-up verification behavior for sensitive operations.
+type Sensitive2FAOptions struct {
+	AllowRecoveryCode bool
+	AllowStepUp       bool
+}
 
-// mfaStepUpWindow 是"近期已通过 2FA"的有效期：窗口内调用敏感方法不再要求验证码。
-const mfaStepUpWindow = 10 * time.Minute
-
-// allowQueryTwoFactorCode 控制是否仍从 URL 查询参数读取 2FA 验证码。
-// 从 URL 取码会把验证码写进反代日志和 Referer，下个版本会移除；
-// 当前保留是为了兼容尚未适配的前端，改成 false 即立即关闭。
-var allowQueryTwoFactorCode = true
-
-var query2FADeprecationOnce sync.Once
-
-func RequireSensitive2FA() gin.HandlerFunc {
+func requireSensitive2FAMiddleware(opts Sensitive2FAOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		_, isAPIKey := c.Get("api_key")
-		uuidRaw, _ := c.Get("uuid")
-		uuid, _ := uuidRaw.(string)
-
-		// 只有账号确实启用了 2FA 时才会去提取验证码：提取可能要读请求体，
-		// 未启用 2FA 的账号不应该为此付出代价。
-		err := VerifySensitive2FAFor(uuid, sessionToken(c), isAPIKey, func() string { return get2FACode(c) })
+		res, err := VerifySensitive2FAWithOpts(c, opts)
 		if err != nil {
-			status := http.StatusUnauthorized
-			if errors.Is(err, accounts.ErrTooMany2FAAttempts) {
-				status = http.StatusTooManyRequests
-			}
-			RespondError(c, status, err.Error())
+			RespondSensitive2FAError(c, err)
 			c.Abort()
 			return
 		}
-		// 标记本请求已通过敏感操作校验，避免下游（RPC 边界）重复校验。
+		// 标记已通过校验，避免 RPC 边界重复校验
 		c.Set("sensitive_2fa_verified", true)
+		if res != nil && res.Method != "" {
+			c.Set("sensitive_2fa_method", res.Method)
+		}
 		c.Next()
 	}
 }
 
-// VerifySensitive2FAFor 是传输无关的敏感操作二次验证入口。
-// API Key 豁免；未启用 2FA 的账号放行；其余需要"近期通过过 2FA"或本次请求带有效验证码。
-// code 是延迟提取函数：只有需要验证码时才会被调用。
-func VerifySensitive2FAFor(userUUID, sessionToken string, isAPIKey bool, code func() string) error {
+func RequireSensitive2FA() gin.HandlerFunc {
+	return requireSensitive2FAMiddleware(Sensitive2FAOptions{AllowStepUp: true})
+}
+
+func RequireSensitive2FAOrRecovery() gin.HandlerFunc {
+	return requireSensitive2FAMiddleware(Sensitive2FAOptions{AllowRecoveryCode: true, AllowStepUp: false})
+}
+
+// RequireStrictSensitive2FA requires a fresh 2FA verification (step-up session grant is never accepted).
+func RequireStrictSensitive2FA(allowRecoveryCode bool) gin.HandlerFunc {
+	return requireSensitive2FAMiddleware(Sensitive2FAOptions{
+		AllowRecoveryCode: allowRecoveryCode,
+		AllowStepUp:       false,
+	})
+}
+
+// RespondSensitive2FAError writes a standardized error response for 2FA failures,
+// including the Retry-After header when rate limited.
+func RespondSensitive2FAError(c *gin.Context, err error) {
+	var se *sensitive2FAError
+	if errors.As(err, &se) && se.retryAfter > 0 {
+		c.Header("Retry-After", strconv.Itoa(se.retryAfter))
+	}
+	RespondError(c, statusCodeOf2FAError(err), err.Error())
+}
+
+// VerifySensitive2FACore 传输无关的 2FA 校验核心。
+// API Key 豁免;未启用 2FA 的用户放行;其余需要有效 code 并强制走速率限制。
+func VerifySensitive2FACore(userUUID, code string, isAPIKey bool) error {
 	if isAPIKey {
 		return nil
 	}
@@ -71,86 +82,139 @@ func VerifySensitive2FAFor(userUUID, sessionToken string, isAPIKey bool, code fu
 	if user.TwoFactor == "" {
 		return nil
 	}
-
-	// step-up：登录时已经验过 TOTP 的会话在窗口内不再重复要求验证码。
-	if sessionToken != "" {
-		if verifiedAt, ok, err := accounts.SessionMFAVerifiedAt(sessionToken); err == nil && ok {
-			if time.Since(verifiedAt) < mfaStepUpWindow {
-				return nil
-			}
-		}
-	}
-
-	codeValue := ""
-	if code != nil {
-		codeValue = code()
-	}
-	if codeValue == "" {
+	if code == "" {
 		return err2FARequired()
 	}
-	ok, verifyErr := accounts.Verify2FaStrict(userUUID, codeValue)
-	if verifyErr != nil {
-		return verifyErr
+	res, err := accounts.Verify2FaWithOptions(userUUID, code, accounts.Verify2FAOptions{
+		PreventReplay:  true,
+		CheckRateLimit: true,
+	})
+	if err != nil {
+		return err
 	}
-	if !ok {
+	if res.RateLimited {
+		return &sensitive2FAError{
+			status:     http.StatusTooManyRequests,
+			retryAfter: res.RetryAfterSeconds,
+			message:    fmt.Sprintf("Too many failed 2FA attempts. Try again in %d seconds.", res.RetryAfterSeconds),
+		}
+	}
+	if !res.Valid {
 		return err2FAInvalid()
-	}
-	// 本次输入有效：把会话在窗口内标记为已通过，后续敏感操作不再要求验证码。
-	if sessionToken != "" {
-		_ = accounts.MarkSessionMFAVerified(sessionToken)
 	}
 	return nil
 }
 
-// StepUpWindowSeconds 返回 step-up 窗口的长度（秒）。
-func StepUpWindowSeconds() int64 {
-	return int64(mfaStepUpWindow / time.Second)
+func getSessionToken(c *gin.Context) string {
+	if session := c.GetString("session"); session != "" {
+		return session
+	}
+	if session, err := c.Cookie("session_token"); err == nil && session != "" {
+		return session
+	}
+	return ""
 }
 
-// StepUpValidUntil 返回当前 cookie 会话 step-up 窗口的截止时间（Unix 秒）。
-// 不是 cookie 会话（API Key 等）、从未通过 2FA 或窗口已过期时返回 0。
-func StepUpValidUntil(c *gin.Context) int64 {
-	if _, isAPIKey := c.Get("api_key"); isAPIKey {
-		return 0
-	}
-	// IdentityMiddleware 只在 cookie 会话有效时写入 "session"。
-	session := c.GetString("session")
-	if session == "" {
-		return 0
-	}
-	verifiedAt, ok, err := accounts.SessionMFAVerifiedAt(session)
-	if err != nil || !ok {
-		return 0
-	}
-	until := verifiedAt.Add(mfaStepUpWindow)
-	if !time.Now().Before(until) {
-		return 0
-	}
-	return until.Unix()
-}
-
-// sessionToken 读取当前请求的会话令牌（cookie 认证场景）。
-func sessionToken(c *gin.Context) string {
-	session, err := c.Cookie("session_token")
-	if err != nil {
-		return ""
-	}
-	return session
-}
-
-// VerifySensitive2FACore 传输无关的 2FA 校验核心。
-// 输入原始值:userUUID、会话令牌、2FA code、是否为 API Key。
-func VerifySensitive2FACore(userUUID, sessionToken, code string, isAPIKey bool) error {
-	return VerifySensitive2FAFor(userUUID, sessionToken, isAPIKey, func() string { return code })
-}
-
-// VerifySensitive2FA gin 适配层:从 gin.Context 提取参数后委托核心校验。
+// VerifySensitive2FA gin 适配层，从 Context 提取参数后委托核心校验（支持当前会话的 Step-Up 宽限窗口）。
 func VerifySensitive2FA(c *gin.Context) error {
-	_, isAPIKey := c.Get("api_key")
-	uuidRaw, _ := c.Get("uuid")
-	uuid, _ := uuidRaw.(string)
-	return VerifySensitive2FAFor(uuid, sessionToken(c), isAPIKey, func() string { return get2FACode(c) })
+	_, err := VerifySensitive2FAWithOpts(c, Sensitive2FAOptions{AllowStepUp: true})
+	return err
 }
+
+// VerifySensitive2FAWithOptions 支持速率限制及可选恢复码校验的敏感操作验证。
+func VerifySensitive2FAWithOptions(c *gin.Context, allowRecoveryCode bool) (*accounts.Verify2FAResult, error) {
+	return VerifySensitive2FAWithOpts(c, Sensitive2FAOptions{
+		AllowRecoveryCode: allowRecoveryCode,
+		AllowStepUp:       !allowRecoveryCode,
+	})
+}
+
+// VerifySensitive2FAWithOpts validates second-factor authorization for sensitive routes.
+func VerifySensitive2FAWithOpts(c *gin.Context, opts Sensitive2FAOptions) (*accounts.Verify2FAResult, error) {
+	_, isAPIKey := c.Get("api_key")
+	if p := GetPrincipal(c); p != nil && p.IsAPIKey {
+		isAPIKey = true
+	}
+	if isAPIKey {
+		return &accounts.Verify2FAResult{Valid: true, Method: "api_key"}, nil
+	}
+	uuidRaw, _ := c.Get("uuid")
+	userUUID, _ := uuidRaw.(string)
+	if userUUID == "" {
+		return nil, err2FARequired()
+	}
+	user, err := accounts.GetUserByUUID(userUUID)
+	if err != nil {
+		return nil, err
+	}
+	if user.TwoFactor == "" {
+		return &accounts.Verify2FAResult{Valid: true, Method: "none"}, nil
+	}
+
+	code := get2FACode(c)
+	if code == "" && opts.AllowRecoveryCode {
+		code = getRecoveryCode(c)
+	}
+	if code == "" && opts.AllowStepUp {
+		if session := getSessionToken(c); session != "" {
+			if _, ok := accounts.GetStepUpExpiry(session, userUUID, c.ClientIP()); ok {
+				return &accounts.Verify2FAResult{Valid: true, Method: "step_up"}, nil
+			}
+		}
+	}
+	if code == "" {
+		return nil, err2FARequired()
+	}
+
+	res, err := accounts.Verify2FaWithOptions(userUUID, code, accounts.Verify2FAOptions{
+		PreventReplay:     true,
+		AllowRecoveryCode: opts.AllowRecoveryCode,
+		CheckRateLimit:    true,
+		ClientIP:          c.ClientIP(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res.RateLimited {
+		return nil, &sensitive2FAError{
+			status:     http.StatusTooManyRequests,
+			retryAfter: res.RetryAfterSeconds,
+			message:    fmt.Sprintf("Too many failed 2FA attempts. Try again in %d seconds.", res.RetryAfterSeconds),
+		}
+	}
+	if !res.Valid {
+		return nil, err2FAInvalid()
+	}
+	if res.Method == "totp" {
+		if session := getSessionToken(c); session != "" {
+			accounts.GrantStepUp(session, userUUID, c.ClientIP())
+		}
+	}
+	return res, nil
+}
+
+func getRecoveryCode(c *gin.Context) string {
+	if code, ok := c.Get("recovery_code"); ok {
+		if codeString, ok := code.(string); ok && codeString != "" {
+			return codeString
+		}
+	}
+	if code := c.GetHeader("X-Recovery-Code"); code != "" {
+		return code
+	}
+	return twoFactorCodeFromBody(c, "recovery_code")
+}
+
+// max2FACodeBodyPeek 是查找验证码时允许预读的请求体上限。
+// 该中间件在需要敏感操作二次验证的请求上运行，不能无上限地缓冲请求体。
+const max2FACodeBodyPeek = 64 << 10
+
+// allowQueryTwoFactorCode 控制是否仍从 URL 查询参数读取 2FA 验证码。
+// 从 URL 取码会把验证码写进反代日志和 Referer，下个版本会移除；
+// 当前保留是为了兼容尚未适配的前端，改成 false 即立即关闭。
+var allowQueryTwoFactorCode = true
+
+var query2FADeprecationOnce sync.Once
 
 // twoFactorBodyKeys 是请求体里可以携带验证码的字段名。
 var twoFactorBodyKeys = []string{"2fa_code", "two_factor_code", "otp"}
@@ -248,19 +312,45 @@ func RequireSensitive2FAFromContext(ctx context.Context, code string) error {
 	if meta == nil || meta.Principal == nil {
 		return errors.New("missing caller identity")
 	}
-	return VerifySensitive2FACore(meta.Principal.UserUUID, meta.SessionToken, code, meta.Principal.IsAPIKey)
+	return VerifySensitiveSession(meta.Principal.UserUUID, meta.SessionToken, meta.RemoteIP, code, meta.Principal.IsAPIKey)
+}
+
+// VerifySensitiveSession shares a single IP-bound grant across REST and RPC.
+func VerifySensitiveSession(uuid, session, ip, code string, isKey bool) error {
+	if !isKey && uuid != "" && session != "" && code == "" {
+		if _, ok := accounts.GetStepUpExpiry(session, uuid, ip); ok {
+			return nil
+		}
+	}
+	if err := VerifySensitive2FACore(uuid, code, isKey); err != nil {
+		return err
+	}
+	if !isKey && code != "" && session != "" {
+		accounts.GrantStepUp(session, uuid, ip)
+	}
+	return nil
 }
 
 func err2FARequired() error {
-	return &sensitive2FAError{"2FA code is required"}
+	return &sensitive2FAError{status: http.StatusUnauthorized, message: "2FA code is required"}
 }
 
 func err2FAInvalid() error {
-	return &sensitive2FAError{"Invalid 2FA code"}
+	return &sensitive2FAError{status: http.StatusUnauthorized, message: "Invalid 2FA code"}
+}
+
+func statusCodeOf2FAError(err error) int {
+	var se *sensitive2FAError
+	if errors.As(err, &se) && se.status != 0 {
+		return se.status
+	}
+	return http.StatusUnauthorized
 }
 
 type sensitive2FAError struct {
-	message string
+	status     int
+	retryAfter int
+	message    string
 }
 
 func (e *sensitive2FAError) Error() string {

@@ -73,7 +73,7 @@ func TestEnable2FAIgnoresClientSuppliedSecret(t *testing.T) {
 	if !ok {
 		t.Fatal("pending secret was not stored server-side")
 	}
-	pendingSecret, _ := pending.(string)
+	pendingSecret := pending
 	if pendingSecret == "" {
 		t.Fatal("pending secret is empty")
 	}
@@ -150,7 +150,7 @@ func TestEnable2FAAcceptsLegacyQueryCode(t *testing.T) {
 				t.Fatalf("generate returned %d", genRec.Code)
 			}
 			pending, _ := pending2FASecrets.Get(uuid)
-			pendingSecret, _ := pending.(string)
+			pendingSecret := pending
 			code, err := totp.GenerateCode(pendingSecret, time.Now().UTC())
 			if err != nil {
 				t.Fatalf("generate code: %v", err)
@@ -184,7 +184,7 @@ func TestEnable2FACodeCannotBeReplayed(t *testing.T) {
 	genCtx, _ := twoFATestContext(t, uuid, "/api/admin/2fa/generate", "")
 	Generate2FA(genCtx)
 	pending, _ := pending2FASecrets.Get(uuid)
-	pendingSecret, _ := pending.(string)
+	pendingSecret := pending
 	code, err := totp.GenerateCode(pendingSecret, time.Now().UTC())
 	if err != nil {
 		t.Fatalf("generate code: %v", err)
@@ -214,13 +214,13 @@ func TestVerify2FAReplayIsUnauthorized(t *testing.T) {
 	}
 
 	first, firstRec := twoFATestContext(t, uuid, "/api/admin/2fa/verify", `{"2fa_code":"`+code+`"}`)
-	Verify2FA(first)
+	Verify2FAStepUp(first)
 	if firstRec.Code != http.StatusOK {
 		t.Fatalf("first verify returned %d: %s", firstRec.Code, firstRec.Body.String())
 	}
 
 	second, secondRec := twoFATestContext(t, uuid, "/api/admin/2fa/verify", `{"2fa_code":"`+code+`"}`)
-	Verify2FA(second)
+	Verify2FAStepUp(second)
 	if secondRec.Code != http.StatusUnauthorized {
 		t.Fatalf("replayed verify returned %d, want 401: %s", secondRec.Code, secondRec.Body.String())
 	}

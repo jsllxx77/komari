@@ -23,11 +23,11 @@ func setupMarketSSRFConfigDB(t *testing.T) {
 		if err := db.Exec("DELETE FROM configs WHERE key = ?", config.SSRFProtectionEnabledKey).Error; err != nil {
 			t.Fatalf("reset %s: %v", config.SSRFProtectionEnabledKey, err)
 		}
+		// Raw SQL bypasses the settings cache, so reload it before the next read.
+		config.SetDb(db)
 	}
 	clearMarketSSRFConfig()
-	t.Cleanup(func() {
-		_ = db.Exec("DELETE FROM configs WHERE key = ?", config.SSRFProtectionEnabledKey).Error
-	})
+	t.Cleanup(clearMarketSSRFConfig)
 }
 
 func TestSSRFProtectionEnabledDefaultsToTrue(t *testing.T) {

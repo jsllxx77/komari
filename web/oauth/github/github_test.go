@@ -2,6 +2,9 @@ package github
 
 import (
 	"testing"
+	"time"
+
+	"github.com/komari-monitor/komari/internal/ttlcache"
 )
 
 func TestAuthorizationStateExpiresAndIsSingleUse(t *testing.T) {
@@ -11,15 +14,16 @@ func TestAuthorizationStateExpiresAndIsSingleUse(t *testing.T) {
 	}
 	_, state := g.GetAuthorizationURL("")
 
-	items := g.stateCache.Items()
-	item, ok := items[state]
-	if !ok {
+	if _, ok := g.stateCache.Get(state); !ok {
 		t.Fatal("state was not stored")
 	}
-	if item.Expiration == 0 {
-		t.Fatal("state must expire instead of being kept forever")
+	expiring := &Github{}
+	expiring.stateCache = ttlcache.New[string, bool](time.Millisecond)
+	_, short := expiring.GetAuthorizationURL("")
+	time.Sleep(10 * time.Millisecond)
+	if _, ok := expiring.stateCache.Get(short); ok {
+		t.Fatal("expired state survived")
 	}
-
 	// The first callback consumes the state even though it fails later for
 	// lacking a code; replaying the same state must then be rejected.
 	if _, err := g.OnCallback(nil, state, map[string]string{}, ""); err == nil || err.Error() != "no code provided" {

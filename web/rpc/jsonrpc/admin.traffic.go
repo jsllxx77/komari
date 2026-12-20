@@ -21,25 +21,51 @@ func init() {
 	RegisterWithGroupAndMeta("getClientTraffic", rpc.RoleAdmin, adminGetClientTraffic, &rpc.MethodMeta{
 		Name:    "admin:getClientTraffic",
 		Summary: "Get a client's traffic cycle and usage",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "check_agent_config", Type: "boolean", Description: "Also query live agent month_rotate config when online"},
+		},
 		Returns: "Traffic cycle configuration, current usage, and quota",
 	})
 	RegisterWithGroupAndMeta("updateClientTrafficConfig", rpc.RoleAdmin, adminUpdateClientTrafficConfig, &rpc.MethodMeta{
 		Name:    "admin:updateClientTrafficConfig",
 		Summary: "Update a client's traffic cycle and quota",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "mode", Type: "string", Required: true, Description: "Cycle mode: agent | monthly | fixed_days"},
+			{Name: "reset_day", Type: "integer", Description: "Day of month (1-31) when mode=monthly"},
+			{Name: "interval_days", Type: "integer", Description: "Cycle length in days when mode=fixed_days"},
+			{Name: "anchor_date", Type: "string", Description: "Cycle start date (YYYY-MM-DD)"},
+			{Name: "anchor_at", Type: "string", Description: "Cycle start RFC3339 timestamp"},
+			{Name: "timezone", Type: "string", Description: "IANA timezone (e.g. Asia/Shanghai)"},
+			{Name: "traffic_limit", Type: "integer", Description: "Monthly/cycle quota in bytes (0 = unlimited)"},
+			{Name: "traffic_limit_type", Type: "string", Description: "Quota calculation type: sum | max | min | up | down"},
+			{Name: "preserve_current_usage", Type: "boolean", Description: "Carry over existing usage when switching modes"},
+		},
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("calibrateClientTraffic", rpc.RoleAdmin, adminCalibrateClientTraffic, &rpc.MethodMeta{
 		Name:    "admin:calibrateClientTraffic",
 		Summary: "Calibrate a client's current traffic cycle",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "target_up", Type: "integer", Description: "Target effective upload bytes"},
+			{Name: "target_down", Type: "integer", Description: "Target effective download bytes"},
+			{Name: "target_total", Type: "integer", Description: "Target total bytes"},
+			{Name: "delta_up", Type: "integer", Description: "Upload byte adjustment"},
+			{Name: "delta_down", Type: "integer", Description: "Download byte adjustment"},
+			{Name: "suppress_alert", Type: "boolean", Description: "Sync traffic alert state after calibration"},
+			{Name: "note", Type: "string", Description: "Audit note"},
+		},
 		Returns: "Calibration before and after values",
 	})
 	RegisterWithGroupAndMeta("resetClientTrafficCycle", rpc.RoleAdmin, adminResetClientTrafficCycle, &rpc.MethodMeta{
 		Name:    "admin:resetClientTrafficCycle",
 		Summary: "Reset a client's current traffic cycle",
-		Params:  []rpc.ParamMeta{{Name: "uuid", Type: "string", Required: true}},
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "note", Type: "string", Description: "Optional audit note"},
+		},
 		Returns: "null",
 	})
 }
@@ -71,12 +97,50 @@ type clientTrafficResponse struct {
 	AgentConfigCheckFailed bool       `json:"agent_config_check_failed,omitempty"`
 }
 
+// flexibleBool accepts both JSON booleans and string forms ("true"/"false")
+// because the REST bridge forwards query strings while native JSON-RPC
+// clients send proper booleans.
+type flexibleBool bool
+
+func (f *flexibleBool) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = false
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		if strings.TrimSpace(s) == "" {
+			*f = false
+			return nil
+		}
+		parsed, err := strconv.ParseBool(strings.TrimSpace(s))
+		if err != nil {
+			return err
+		}
+		*f = flexibleBool(parsed)
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*f = flexibleBool(b)
+	return nil
+}
+
 func adminGetClientTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
-		UUID             string `json:"uuid"`
-		CheckAgentConfig string `json:"check_agent_config"`
+		UUID             string       `json:"uuid"`
+		CheckAgentConfig flexibleBool `json:"check_agent_config"`
 	}
-	if err := req.BindParams(&params); err != nil || strings.TrimSpace(params.UUID) == "" {
+	if err := req.BindParams(&params); err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid uuid or check_agent_config value", nil)
+	}
+	if strings.TrimSpace(params.UUID) == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "uuid is required", nil)
 	}
 	client, err := clients.GetClientByUUID(params.UUID)
@@ -131,24 +195,18 @@ func adminGetClientTraffic(ctx context.Context, req *rpc.JsonRpcRequest) (any, *
 		}
 	}
 
-	if params.CheckAgentConfig != "" {
-		check, parseErr := strconv.ParseBool(params.CheckAgentConfig)
-		if parseErr != nil {
-			return nil, rpc.MakeError(rpc.InvalidParams, "check_agent_config must be a boolean", nil)
-		}
-		if check {
-			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			startup, startupErr := agent_runtime.GetStartupConfig(checkCtx, params.UUID)
-			cancel()
-			if startupErr == nil {
-				enabled, day := parseMonthRotate(startup["month_rotate"])
-				resp.AgentMonthRotate = &enabled
-				resp.AgentMonthRotateDay = day
-			} else {
-				disabled := false
-				resp.AgentMonthRotate = &disabled
-				resp.AgentConfigCheckFailed = true
-			}
+	if params.CheckAgentConfig {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		startup, startupErr := agent_runtime.GetStartupConfig(checkCtx, params.UUID)
+		cancel()
+		if startupErr == nil {
+			enabled, day := parseMonthRotate(startup["month_rotate"])
+			resp.AgentMonthRotate = &enabled
+			resp.AgentMonthRotateDay = day
+		} else {
+			disabled := false
+			resp.AgentMonthRotate = &disabled
+			resp.AgentConfigCheckFailed = true
 		}
 	}
 	return resp, nil
@@ -250,6 +308,12 @@ func adminUpdateClientTrafficConfig(ctx context.Context, req *rpc.JsonRpcRequest
 	if beforeMode != params.Mode {
 		notifier.ResetTrafficAlertState(params.UUID)
 		if params.PreserveCurrentUsage && switchedFromAgent {
+			// Re-read the client so the alert sync sees the traffic_limit the
+			// same request just persisted; the stale pre-update snapshot would
+			// otherwise skip suppression for newly configured quotas.
+			if refreshed, refreshErr := clients.GetClientByUUID(params.UUID); refreshErr == nil {
+				client = refreshed
+			}
 			notifier.SyncTrafficAlertForClient(client, trafficledger.ResolveDisplay(params.UUID, 0, 0))
 		}
 	}
@@ -376,8 +440,11 @@ func adminResetClientTrafficCycle(ctx context.Context, req *rpc.JsonRpcRequest) 
 
 func formatTrafficBytes(b int64) string {
 	const unit = 1024
-	if b < 0 {
-		return "-" + formatTrafficBytes(-b)
+	// Non-positive values are formatted directly: negating math.MinInt64
+	// overflows back to itself and the old recursive implementation would
+	// overflow the goroutine stack and crash the process.
+	if b <= 0 {
+		return "0 B"
 	}
 	if b < unit {
 		return fmt.Sprintf("%d B", b)

@@ -6,10 +6,10 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database"
+	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/pkg/rpc"
@@ -23,18 +23,54 @@ import (
 
 func init() {
 	rpc.Allow("public:*", rpc.RoleGuest)
-	regPublic("getMe", publicGetMe, "Get current user info (guest-aware)")
-	regPublic("getNodesInformation", publicGetNodesInformation, "List visible nodes (basic info)")
-	regPublic("getPublicSettings", publicGetPublicSettings, "Get public site settings")
-	regPublic("getVersion", publicGetVersion, "Get server version")
-	regPublic("getClientRecentRecords", publicGetClientRecentRecords, "Get a client's recent records")
-	regPublic("getRecordsByUUID", publicGetRecordsByUUID, "Get load records for a client")
-	regPublic("getPingRecords", publicGetPingRecords, "Get ping records")
-	regPublic("getPublicPingTasks", publicGetPublicPingTasks, "List public ping tasks")
+	regPublicMeta("getMe", publicGetMe, rpc.MethodMeta{
+		Summary: "Get current user info (guest-aware)",
+	})
+	regPublicMeta("getNodesInformation", publicGetNodesInformation, rpc.MethodMeta{
+		Summary: "List visible nodes (basic info)",
+		Returns: "Client[]",
+	})
+	regPublicMeta("getPublicSettings", publicGetPublicSettings, rpc.MethodMeta{
+		Summary: "Get public site settings",
+	})
+	regPublicMeta("getVersion", publicGetVersion, rpc.MethodMeta{
+		Summary: "Get server version",
+	})
+	regPublicMeta("getClientRecentRecords", publicGetClientRecentRecords, rpc.MethodMeta{
+		Summary: "Get a client's recent records",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+	})
+	regPublicMeta("getRecordsByUUID", publicGetRecordsByUUID, rpc.MethodMeta{
+		Summary: "Get load records for a client",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "load_type", Type: "string", Description: "cpu|gpu|ram|swap|load|temp|disk|network|process|connections|all"},
+			{Name: "hours", Type: "string", Description: "Lookback hours (default '4')"},
+		},
+	})
+	regPublicMeta("getPingRecords", publicGetPingRecords, rpc.MethodMeta{
+		Summary: "Get ping records",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Description: "Client UUID (required unless task_id set)"},
+			{Name: "task_id", Type: "string", Description: "Ping task ID"},
+			{Name: "hours", Type: "string", Description: "Lookback hours"},
+			{Name: "max_count", Type: "integer", Description: "Maximum points"},
+		},
+	})
+	regPublicMeta("getPublicPingTasks", publicGetPublicPingTasks, rpc.MethodMeta{
+		Summary: "List public ping tasks",
+	})
 }
 
 func regPublic(name string, h rpc.Handler, summary string) {
 	RegisterWithGroupAndMeta(name, "public", h, &rpc.MethodMeta{Name: "public:" + name, Summary: summary})
+}
+
+func regPublicMeta(name string, h rpc.Handler, meta rpc.MethodMeta) {
+	meta.Name = "public:" + name
+	RegisterWithGroupAndMeta(name, "public", h, &meta)
 }
 
 // isLoginFromCtx 依据 meta 判断是否为已登录管理员。
@@ -95,14 +131,21 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 		return guest, nil
 	}
 	u := meta.User
-	return map[string]any{
-		"username":    u.Username,
-		"logged_in":   true,
-		"uuid":        u.UUID,
-		"sso_type":    u.SSOType,
-		"sso_id":      u.SSOID,
-		"2fa_enabled": u.TwoFactor != "",
-	}, nil
+	resp := map[string]any{
+		"username":       u.Username,
+		"logged_in":      true,
+		"uuid":           u.UUID,
+		"sso_type":       u.SSOType,
+		"sso_id":         u.SSOID,
+		"2fa_enabled":    u.TwoFactor != "",
+		"2fa_enabled_at": u.TwoFactorEnabledAt,
+	}
+	if u.TwoFactor != "" && meta.SessionToken != "" {
+		if exp, ok := accounts.GetStepUpExpiry(meta.SessionToken, u.UUID, meta.RemoteIP); ok {
+			resp["step_up_expires_at"] = exp
+		}
+	}
+	return resp, nil
 }
 
 func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -167,8 +210,8 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid load_type parameter", nil)
 	}
 	now := time.Now().UTC()
-	clientRecords, err := records.QueryRecords(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now, records.RecordQueryOptions{
-		MetricNames: records.LoadTypeMetricNames(params.LoadType),
+	clientRecords, err := metricstore.QueryRecords(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now, metricstore.RecordQueryOptions{
+		MetricNames: metricstore.LoadTypeMetricNames(params.LoadType),
 	})
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records: "+err.Error(), nil)
@@ -186,7 +229,7 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		}
 	}
 	if params.LoadType == "" || params.LoadType == "all" || params.LoadType == "gpu" {
-		gpuRecords, err := records.QueryGPURecords(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now)
+		gpuRecords, err := metricstore.GetGPURecordsByClientAndTime(ctx, params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch GPU records: "+err.Error(), nil)
 		}
@@ -249,7 +292,7 @@ func filterPublicRecordsByLoadType(recs []models.Record, loadType string) []map[
 	out := make([]map[string]any, 0, len(recs))
 	for _, r := range recs {
 		record := map[string]any{"client": r.Client, "time": r.Time}
-		p := records.ProjectLoad(r, loadType)
+		p := metricstore.ProjectLoad(r, loadType)
 		switch loadType {
 		case "cpu":
 			record["cpu"] = *p.Cpu

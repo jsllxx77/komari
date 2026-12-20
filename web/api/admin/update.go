@@ -43,10 +43,11 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	if req.Password != nil || req.Name != nil {
-		// 改密码和改用户名都会影响登录方式，统一要求敏感操作二次验证。
-		c.Set("2fa_code", req.TwoFa)
-		if err := api.VerifySensitive2FA(c); err != nil {
-			api.RespondError(c, 401, err.Error())
+		if req.TwoFa != "" {
+			c.Set("2fa_code", req.TwoFa)
+		}
+		if _, err := api.VerifySensitive2FAWithOpts(c, api.Sensitive2FAOptions{AllowStepUp: req.Password == nil}); err != nil {
+			api.RespondSensitive2FAError(c, err)
 			return
 		}
 	}

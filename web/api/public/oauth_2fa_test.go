@@ -14,6 +14,7 @@ import (
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/web/oauth"
 	"github.com/pquerna/otp/totp"
 )
 
@@ -21,13 +22,14 @@ const oauthTestTOTPSecret = "JBSWY3DPEHPK3PXP"
 
 func oauthTestUser(t *testing.T, username string) string {
 	t.Helper()
+	setupOAuthTestRouter(t)
 	user, err := accounts.CreateAccount(username, "Secret-password1")
 	if err != nil {
 		t.Fatalf("create account: %v", err)
 	}
 	t.Cleanup(func() {
 		accounts.Forget2FAState(user.UUID)
-		oauth2FAPending.Flush()
+		oauth.ResetFlowCachesForTest()
 		_ = accounts.DeleteAccountByUsername(username)
 	})
 	return user.UUID
@@ -35,7 +37,6 @@ func oauthTestUser(t *testing.T, username string) string {
 
 func newOAuthContext(t *testing.T, method, method2, body string) (*gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	req := httptest.NewRequest(method, method2, strings.NewReader(body))
@@ -46,10 +47,15 @@ func newOAuthContext(t *testing.T, method, method2, body string) (*gin.Context, 
 	return c, w
 }
 
+func startPendingOAuth2FA(c *gin.Context, userUUID string) {
+	token := oauth.CreatePending2FA(oauth.Pending2FA{UserUUID: userUUID, ProviderName: "mocktest"})
+	setOAuthCookie(c, oauth2FACookieName, token, int(oauth.Pending2FATTL.Seconds()))
+}
+
 func pendingCookie(t *testing.T, w *httptest.ResponseRecorder) *http.Cookie {
 	t.Helper()
 	for _, cookie := range w.Result().Cookies() {
-		if cookie.Name == oauth2FACookie {
+		if cookie.Name == oauth2FACookieName {
 			return cookie
 		}
 	}
@@ -82,7 +88,7 @@ func TestOAuth2FALoginRequiresValidCode(t *testing.T) {
 	// 错误的验证码：不发会话。
 	badCtx, badRec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {"000000"}}.Encode())
 	badCtx.Request.AddCookie(cookie)
-	OAuth2FASubmit(badCtx)
+	VerifyOAuth2FA(badCtx)
 	if hasSessionCookie(badRec) {
 		t.Fatal("a wrong code issued a session")
 	}
@@ -97,7 +103,7 @@ func TestOAuth2FALoginRequiresValidCode(t *testing.T) {
 	}
 	okCtx, okRec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {code}}.Encode())
 	okCtx.Request.AddCookie(cookie)
-	OAuth2FASubmit(okCtx)
+	VerifyOAuth2FA(okCtx)
 	if !hasSessionCookie(okRec) {
 		t.Fatalf("valid code did not create a session (status %d): %s", okRec.Code, okRec.Body.String())
 	}
@@ -116,7 +122,7 @@ func TestOAuth2FALoginRequiresValidCode(t *testing.T) {
 	// 同一个待验证令牌不能再用一次。
 	replayCtx, replayRec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {code}}.Encode())
 	replayCtx.Request.AddCookie(cookie)
-	OAuth2FASubmit(replayCtx)
+	VerifyOAuth2FA(replayCtx)
 	if hasSessionCookie(replayRec) {
 		t.Fatal("a consumed pending token was accepted again")
 	}
@@ -136,10 +142,10 @@ func TestOAuth2FAInvalidatesAfterTooManyAttempts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate code: %v", err)
 	}
-	for i := 0; i < oauth2FAMaxAttempts; i++ {
+	for i := 0; i < oauth.Pending2FAMaxAttempts; i++ {
 		ctx, rec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {"000000"}}.Encode())
 		ctx.Request.AddCookie(cookie)
-		OAuth2FASubmit(ctx)
+		VerifyOAuth2FA(ctx)
 		if hasSessionCookie(rec) {
 			t.Fatal("wrong code issued a session")
 		}
@@ -147,13 +153,13 @@ func TestOAuth2FAInvalidatesAfterTooManyAttempts(t *testing.T) {
 
 	afterCtx, afterRec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {code}}.Encode())
 	afterCtx.Request.AddCookie(cookie)
-	OAuth2FASubmit(afterCtx)
+	VerifyOAuth2FA(afterCtx)
 	if hasSessionCookie(afterRec) {
 		t.Fatal("pending token survived more than the allowed number of failures")
 	}
 }
 
-// 并发提交同一个待验证令牌：最多校验 oauth2FAMaxAttempts 次，之后令牌作废。
+// 并发提交同一个待验证令牌：最多校验 oauth.Pending2FAMaxAttempts 次，之后令牌作废。
 func TestOAuth2FAConcurrentAttemptsAreBounded(t *testing.T) {
 	uuid := oauthTestUser(t, "oauth-2fa-concurrent")
 	if err := accounts.Enable2Fa(uuid, oauthTestTOTPSecret); err != nil {
@@ -162,10 +168,10 @@ func TestOAuth2FAConcurrentAttemptsAreBounded(t *testing.T) {
 
 	var evaluated int64
 	original := oauth2FAVerify
-	oauth2FAVerify = func(userUUID, code string) (bool, error) {
+	oauth2FAVerify = func(userUUID, code string, opts accounts.Verify2FAOptions) (*accounts.Verify2FAResult, error) {
 		atomic.AddInt64(&evaluated, 1)
 		time.Sleep(20 * time.Millisecond)
-		return false, nil
+		return &accounts.Verify2FAResult{}, nil
 	}
 	t.Cleanup(func() { oauth2FAVerify = original })
 
@@ -183,7 +189,7 @@ func TestOAuth2FAConcurrentAttemptsAreBounded(t *testing.T) {
 			<-start
 			ctx, rec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {"000000"}}.Encode())
 			ctx.Request.AddCookie(cookie)
-			OAuth2FASubmit(ctx)
+			VerifyOAuth2FA(ctx)
 			if hasSessionCookie(rec) {
 				atomic.AddInt64(&sessions, 1)
 			}
@@ -195,10 +201,10 @@ func TestOAuth2FAConcurrentAttemptsAreBounded(t *testing.T) {
 	if sessions != 0 {
 		t.Fatalf("%d wrong codes created a session", sessions)
 	}
-	if got := atomic.LoadInt64(&evaluated); got > oauth2FAMaxAttempts {
-		t.Fatalf("%d concurrent attempts were evaluated, want at most %d", got, oauth2FAMaxAttempts)
+	if got := atomic.LoadInt64(&evaluated); got > oauth.Pending2FAMaxAttempts {
+		t.Fatalf("%d concurrent attempts were evaluated, want at most %d", got, oauth.Pending2FAMaxAttempts)
 	}
-	if _, ok := oauth2FAPending.Get(cookie.Value); ok {
+	if _, ok := oauth.GetPending2FA(cookie.Value); ok {
 		t.Fatal("pending token survived after the attempt limit was reached")
 	}
 
@@ -210,7 +216,7 @@ func TestOAuth2FAConcurrentAttemptsAreBounded(t *testing.T) {
 	}
 	ctx, rec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {code}}.Encode())
 	ctx.Request.AddCookie(cookie)
-	OAuth2FASubmit(ctx)
+	VerifyOAuth2FA(ctx)
 	if hasSessionCookie(rec) {
 		t.Fatal("an invalidated pending token still created a session")
 	}
@@ -218,7 +224,7 @@ func TestOAuth2FAConcurrentAttemptsAreBounded(t *testing.T) {
 
 func TestOAuth2FAFormRedirectsWithoutPendingLogin(t *testing.T) {
 	ctx, rec := newOAuthContext(t, http.MethodGet, oauth2FAPagePath, "")
-	ctx.Request.AddCookie(&http.Cookie{Name: oauth2FACookie, Value: "not-a-real-token"})
+	ctx.Request.AddCookie(&http.Cookie{Name: oauth2FACookieName, Value: "not-a-real-token"})
 	OAuth2FAForm(ctx)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/" {
 		t.Fatalf("expected a redirect home, got %d %q", rec.Code, rec.Header().Get("Location"))
@@ -227,7 +233,7 @@ func TestOAuth2FAFormRedirectsWithoutPendingLogin(t *testing.T) {
 
 func TestOAuth2FAFormRejectsSubmissionsWithoutCookie(t *testing.T) {
 	ctx, rec := newOAuthContext(t, http.MethodPost, oauth2FAPagePath, url.Values{"code": {"123456"}}.Encode())
-	OAuth2FASubmit(ctx)
+	VerifyOAuth2FA(ctx)
 	if hasSessionCookie(rec) {
 		t.Fatal("submission without a pending token created a session")
 	}

@@ -6,8 +6,7 @@ import (
 	"time"
 
 	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
+
 	"github.com/pquerna/otp/totp"
 )
 
@@ -23,7 +22,7 @@ func stepUpTestUser(t *testing.T, username string, with2FA bool) (string, string
 	}
 	t.Cleanup(func() {
 		accounts.Forget2FAState(user.UUID)
-		_ = accounts.DeleteSessionsExcept(user.UUID, "")
+		_ = accounts.DeleteOtherSessions(user.UUID, "")
 		_ = accounts.DeleteAccountByUsername(username)
 	})
 	if with2FA {
@@ -41,7 +40,7 @@ func stepUpTestUser(t *testing.T, username string, with2FA bool) (string, string
 func TestSensitive2FARequiresCodeWithoutStepUp(t *testing.T) {
 	uuid, session := stepUpTestUser(t, "stepup-none", true)
 
-	err := VerifySensitive2FAFor(uuid, session, false, func() string { return "" })
+	err := VerifySensitiveSession(uuid, session, "127.0.0.1", "", false)
 	if err == nil || !strings.Contains(err.Error(), "2FA code is required") {
 		t.Fatalf("expected a 2FA requirement, got %v", err)
 	}
@@ -50,20 +49,16 @@ func TestSensitive2FARequiresCodeWithoutStepUp(t *testing.T) {
 func TestSensitive2FAUsesStepUpWindow(t *testing.T) {
 	uuid, session := stepUpTestUser(t, "stepup-window", true)
 
-	if err := accounts.MarkSessionMFAVerified(session); err != nil {
-		t.Fatalf("mark verified: %v", err)
-	}
-	if err := VerifySensitive2FAFor(uuid, session, false, func() string { return "" }); err != nil {
+	accounts.GrantStepUp(session, uuid, "127.0.0.1")
+	if err := VerifySensitiveSession(uuid, session, "127.0.0.1", "", false); err != nil {
 		t.Fatalf("fresh step-up window should pass without a code, got %v", err)
 	}
 
-	// 把时间往前拨 11 分钟，窗口应失效。
-	db := dbcore.GetDBInstance()
-	old := time.Now().UTC().Add(-11 * time.Minute)
-	if err := db.Model(&models.Session{}).Where("session = ?", session).Update("mfa_verified_at", old).Error; err != nil {
-		t.Fatalf("backdate verified at: %v", err)
+	if err := VerifySensitiveSession(uuid, session, "192.0.2.3", "", false); err == nil {
+		t.Fatal("grant crossed client IPs")
 	}
-	if err := VerifySensitive2FAFor(uuid, session, false, func() string { return "" }); err == nil {
+	accounts.RevokeStepUpBySession(session)
+	if err := VerifySensitiveSession(uuid, session, "127.0.0.1", "", false); err == nil {
 		t.Fatal("an expired step-up window must require a code again")
 	}
 }
@@ -75,22 +70,19 @@ func TestSensitive2FAFreshCodeExtendsStepUp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generate code: %v", err)
 	}
-	if err := VerifySensitive2FAFor(uuid, session, false, func() string { return code }); err != nil {
+	if err := VerifySensitiveSession(uuid, session, "127.0.0.1", code, false); err != nil {
 		t.Fatalf("valid code rejected: %v", err)
 	}
-	verifiedAt, ok, err := accounts.SessionMFAVerifiedAt(session)
-	if err != nil {
-		t.Fatalf("read verified at: %v", err)
-	}
-	if !ok || time.Since(verifiedAt) > time.Minute {
-		t.Fatalf("session was not marked as verified: ok=%v at=%v", ok, verifiedAt)
+	expiry, ok := accounts.GetStepUpExpiry(session, uuid, "127.0.0.1")
+	if !ok || time.Until(expiry) < accounts.StepUpVerificationTTL-time.Minute {
+		t.Fatalf("missing or short grant: %v", expiry)
 	}
 }
 
 func TestSensitive2FAWrongCodeRejected(t *testing.T) {
 	uuid, session := stepUpTestUser(t, "stepup-wrong", true)
 
-	err := VerifySensitive2FAFor(uuid, session, false, func() string { return "000000" })
+	err := VerifySensitiveSession(uuid, session, "127.0.0.1", "000000", false)
 	if err == nil || !strings.Contains(err.Error(), "Invalid 2FA code") {
 		t.Fatalf("expected invalid code error, got %v", err)
 	}
@@ -98,12 +90,12 @@ func TestSensitive2FAWrongCodeRejected(t *testing.T) {
 
 func TestSensitive2FASkipsUsersWithoutTwoFactorAndAPIKeys(t *testing.T) {
 	uuid, session := stepUpTestUser(t, "stepup-disabled", false)
-	if err := VerifySensitive2FAFor(uuid, session, false, func() string { return "" }); err != nil {
+	if err := VerifySensitiveSession(uuid, session, "127.0.0.1", "", false); err != nil {
 		t.Fatalf("accounts without 2FA must not be asked for a code: %v", err)
 	}
 
 	uuid2, session2 := stepUpTestUser(t, "stepup-apikey", true)
-	if err := VerifySensitive2FAFor(uuid2, session2, true, func() string { return "" }); err != nil {
+	if err := VerifySensitiveSession(uuid2, session2, "127.0.0.1", "", true); err != nil {
 		t.Fatalf("API key callers are exempt: %v", err)
 	}
 }

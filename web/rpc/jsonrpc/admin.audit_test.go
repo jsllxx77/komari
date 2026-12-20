@@ -7,7 +7,10 @@ import (
 
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
+	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func testAuditContext(ip, userUUID string) context.Context {
@@ -105,6 +108,26 @@ func TestClientLifecycleAuditLogsIncludeNameAndChanges(t *testing.T) {
 }
 
 func TestSettingsAndDBExecAuditLogsRetainContextAndRedactSecrets(t *testing.T) {
+	// TestMain shares a database across runs. Give this test a fresh settings
+	// store so repeated writes still exercise the change and redaction paths.
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	shared := dbcore.GetDBInstance()
+	t.Cleanup(func() {
+		config.SetDb(shared)
+		if err := sqlDB.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	config.SetDb(db)
+
 	// 修改 api_key 属于敏感设置，本 fork 要求 step-up 二次验证；这里用 API Key
 	// 身份调用（豁免 2FA），只验证审计日志内容。
 	ctx := rpc.NewContextWithMeta(context.Background(), &rpc.ContextMeta{

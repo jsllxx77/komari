@@ -2,7 +2,7 @@ package public
 
 import (
 	"encoding/json"
-	"errors"
+
 	"fmt"
 	"io"
 	"math"
@@ -24,9 +24,10 @@ import (
 )
 
 type LoginRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-	TwoFa    string `json:"2fa_code"`
+	Username     string `json:"username"`
+	Password     string `json:"password"`
+	TwoFa        string `json:"2fa_code"`
+	RecoveryCode string `json:"recovery_code"`
 }
 
 const sessionCookieMaxAge = 2592000
@@ -94,8 +95,21 @@ func Login(c *gin.Context) {
 	}
 
 	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
+	if limited, retryAfter := accounts.CheckLoginRateLimit(data.Username, clientIP); limited {
+		loginAttempts.Cancel(res)
+		msg := fmt.Sprintf("Login blocked (rate limit): username=%s", auditlog.Truncate(data.Username, 64))
+		if ua != "" {
+			msg += ", ua=" + ua
+		}
+		auditlog.Log(clientIP, "", msg, "warn")
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		api.RespondError(c, http.StatusTooManyRequests, fmt.Sprintf("Too many login attempts. Try again in %d seconds.", retryAfter))
+		return
+	}
+
 	uuid, success := accounts.CheckPassword(data.Username, data.Password)
 	if !success {
+		accounts.RecordLoginFailure(data.Username, clientIP)
 		// 用户名来自未认证请求，截断后再写入审计日志。
 		msg := fmt.Sprintf("Login failed (password): username=%s, reason=invalid credentials", auditlog.Truncate(data.Username, 64))
 		if ua != "" {
@@ -114,22 +128,55 @@ func Login(c *gin.Context) {
 		return
 	}
 	userLabel := auditlog.FormatUser(user.Username, uuid)
-	twoFAVerified := false
-	if user.TwoFactor != "" { // 开启了2FA
-		if data.TwoFa == "" {
+	used2FA := user.TwoFactor != ""
+	var twoFAResult *accounts.Verify2FAResult
+	if used2FA { // 开启了2FA
+		twoFaInput := strings.TrimSpace(data.TwoFa)
+		if twoFaInput == "" {
+			twoFaInput = strings.TrimSpace(data.RecoveryCode)
+		}
+		if twoFaInput == "" {
 			loginAttempts.Cancel(res)
-			api.RespondError(c, http.StatusUnauthorized, "2FA code is required")
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"status":       "error",
+				"message":      "2FA code is required",
+				"requires_2fa": true,
+			})
 			return
 		}
-		ok, verifyErr := accounts.Verify2FaStrict(uuid, data.TwoFa)
-		if errors.Is(verifyErr, accounts.ErrTooMany2FAAttempts) {
+		factorResult, verifyErr := accounts.Verify2FaWithOptions(uuid, twoFaInput, accounts.Verify2FAOptions{
+			AllowRecoveryCode: true,
+			PreventReplay:     true,
+			CheckRateLimit:    true,
+			ClientIP:          clientIP,
+		})
+		if verifyErr != nil {
 			loginAttempts.Cancel(res)
-			auditlog.Log(clientIP, uuid, "password login blocked: too many 2FA attempts", "warn")
-			c.Header("Retry-After", "300")
-			api.RespondError(c, http.StatusTooManyRequests, accounts.ErrTooMany2FAAttempts.Error())
+			api.RespondError(c, http.StatusInternalServerError, "Failed to verify 2FA: "+verifyErr.Error())
 			return
 		}
-		if verifyErr != nil || !ok {
+		if factorResult.RateLimited {
+			loginAttempts.Cancel(res)
+			msg := fmt.Sprintf("Login failed (password): user=%s, reason=2FA rate limited", userLabel)
+			if ua != "" {
+				msg += ", ua=" + ua
+			}
+			auditlog.Log(clientIP, uuid, msg, "warn")
+			c.Header("Retry-After", strconv.Itoa(factorResult.RetryAfterSeconds))
+			api.RespondError(c, http.StatusTooManyRequests, fmt.Sprintf("Too many failed 2FA attempts. Try again in %d seconds.", factorResult.RetryAfterSeconds))
+			return
+		}
+		if factorResult.Replayed {
+			loginAttempts.Cancel(res)
+			msg := fmt.Sprintf("Login failed (password): user=%s, reason=replayed 2FA code", userLabel)
+			if ua != "" {
+				msg += ", ua=" + ua
+			}
+			auditlog.Log(c.ClientIP(), uuid, msg, "warn")
+			api.RespondError(c, http.StatusUnauthorized, "This 2FA code has already been used. Please wait for the next code.")
+			return
+		}
+		if !factorResult.Valid {
 			msg := fmt.Sprintf("Login failed (password): user=%s, reason=invalid 2FA code", userLabel)
 			if ua != "" {
 				msg += ", ua=" + ua
@@ -139,29 +186,36 @@ func Login(c *gin.Context) {
 			api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
 			return
 		}
-		twoFAVerified = true
+		twoFAResult = factorResult
 	}
 	// Create session
-	session, err := accounts.CreateSession(uuid, sessionCookieMaxAge, c.Request.UserAgent(), c.ClientIP(), "password")
+	accounts.ResetLoginRateLimit(data.Username, clientIP)
+	session, err := accounts.CreateSession(uuid, sessionCookieMaxAge, c.Request.UserAgent(), clientIP, "password")
 	if err != nil {
 		loginAttempts.Cancel(res)
 		api.RespondError(c, http.StatusInternalServerError, "Failed to create session: "+err.Error())
 		return
 	}
-	if twoFAVerified {
-		// 登录时刚验过 TOTP：会话在 step-up 窗口内不再要求重复输入验证码。
-		if err := accounts.MarkSessionMFAVerified(session); err != nil {
-			auditlog.Log(clientIP, uuid, "failed to record 2FA step-up state: "+err.Error(), "warn")
-		}
+	if twoFAResult != nil && twoFAResult.Method == "totp" {
+		accounts.GrantStepUp(session, uuid, clientIP)
 	}
 	loginAttempts.ConfirmSuccess(res, now)
 	setSessionCookie(c, session, sessionCookieMaxAge)
-	msg := fmt.Sprintf("Logged in (password): user=%s, 2fa=%t", userLabel, twoFAVerified)
+	msg := fmt.Sprintf("Logged in (password): user=%s, 2fa=%t", userLabel, used2FA)
+	if used2FA && twoFAResult != nil {
+		msg = fmt.Sprintf("Logged in (password): user=%s, 2fa=%s", userLabel, twoFAResult.Method)
+		if twoFAResult.Method == "recovery_code" {
+			msg += fmt.Sprintf(", recovery_codes_remaining=%d", twoFAResult.RecoveryRemaining)
+		}
+	}
 	if ua != "" {
 		msg += ", ua=" + ua
 	}
-	auditlog.Log(clientIP, uuid, msg, "login")
-	// 只通过 HttpOnly cookie 下发会话，响应体不再包含明文 session_token。
+	auditlog.Log(c.ClientIP(), uuid, msg, "login")
+	if twoFAResult != nil && twoFAResult.Method == "recovery_code" {
+		api.RespondSuccess(c, gin.H{"recovery_code_used": true, "recovery_codes_remaining": twoFAResult.RecoveryRemaining})
+		return
+	}
 	api.RespondSuccess(c, nil)
 }
 

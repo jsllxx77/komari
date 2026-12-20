@@ -7,7 +7,6 @@ import (
 
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/models"
-	recordsdb "github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/sampling"
@@ -15,7 +14,20 @@ import (
 )
 
 func init() {
-	Register("getRecords", getRecords)
+	RegisterWithGroupAndMeta("getRecords", "common", getRecords, &rpc.MethodMeta{
+		Summary: "Query historical load or ping records",
+		Params: []rpc.ParamMeta{
+			{Name: "type", Type: "string", Description: "Record type: load (default) or ping"},
+			{Name: "uuid", Type: "string", Description: "Client UUID (empty = all visible clients)"},
+			{Name: "hours", Type: "integer", Description: "Lookback hours (default 1 when start/end omitted)"},
+			{Name: "start", Type: "string", Description: "Optional RFC3339 start timestamp"},
+			{Name: "end", Type: "string", Description: "Optional RFC3339 end timestamp"},
+			{Name: "load_type", Type: "string", Description: "For type=load: cpu|gpu|ram|swap|load|temp|disk|network|process|connections|all"},
+			{Name: "task_id", Type: "integer", Description: "For type=ping: optional ping task ID (-1 or omitted for all)"},
+			{Name: "maxCount", Type: "integer", Description: "Maximum points (-1 = unlimited, default 4000)"},
+		},
+		Returns: "{ records, count, from?, to? }",
+	})
 }
 
 func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -99,11 +111,11 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 		// interval instead of materializing points that will be sampled away.
 		// Fetch only the metrics backing load_type. Unknown types keep the
 		// compatible full-query path; the later filter still zeroes other fields.
-		opts := recordsdb.RecordQueryOptions{
-			MetricNames: recordsdb.LoadTypeMetricNames(params.LoadType),
+		opts := metricstore.RecordQueryOptions{
+			MetricNames: metricstore.LoadTypeMetricNames(params.LoadType),
 			MaxPoints:   maxCount,
 		}
-		recs, err := recordsdb.QueryRecords(ctx, params.UUID, startTime, endTime, opts)
+		recs, err := metricstore.QueryRecords(ctx, params.UUID, startTime, endTime, opts)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records", err.Error())
 		}
@@ -383,7 +395,7 @@ func sampleEvenly[T any](in []T, k int) []T {
 type flatRecord struct {
 	Client string    `json:"client"`
 	Time   time.Time `json:"time"`
-	recordsdb.LoadProjection
+	metricstore.LoadProjection
 }
 
 func filterRecordsByLoadType(recs []models.Record, loadType string) []flatRecord {
@@ -392,7 +404,7 @@ func filterRecordsByLoadType(recs []models.Record, loadType string) []flatRecord
 		out = append(out, flatRecord{
 			Client:         r.Client,
 			Time:           r.Time,
-			LoadProjection: recordsdb.ProjectLoad(r, loadType),
+			LoadProjection: metricstore.ProjectLoad(r, loadType),
 		})
 	}
 	return out

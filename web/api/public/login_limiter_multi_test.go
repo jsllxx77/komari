@@ -188,6 +188,8 @@ func TestLoginLimiterBeginGroupsIPv6By64(t *testing.T) {
 }
 
 func TestLoginCorrectPasswordRejectedAfterIPUsernameFailures(t *testing.T) {
+	accounts.ResetAllSecurityRateLimits()
+	t.Cleanup(accounts.ResetAllSecurityRateLimits)
 	gin.SetMode(gin.TestMode)
 	previousLimiter := loginAttempts
 	loginAttempts = newLoginLimiter(10, 15*time.Minute, 1000)
@@ -206,14 +208,15 @@ func TestLoginCorrectPasswordRejectedAfterIPUsernameFailures(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = accounts.DeleteAccountByUsername(username) })
 
-	for i := 0; i < 10; i++ {
+	// The account/IP limit (8 in five minutes) applies before the 15-minute cap.
+	for i := 0; i < 8; i++ {
 		if w := postLogin(t, username, "wrong"); w.Code != http.StatusUnauthorized {
 			t.Fatalf("failed attempt %d status = %d, want 401", i+1, w.Code)
 		}
 	}
 	w := postLogin(t, username, password)
 	if w.Code != http.StatusTooManyRequests {
-		t.Fatalf("correct password after 10 failures status = %d, want 429", w.Code)
+		t.Fatalf("correct password after 8 failures status = %d, want 429", w.Code)
 	}
 	if w.Header().Get("Retry-After") == "" {
 		t.Fatal("rate limited response should include Retry-After")
@@ -221,6 +224,8 @@ func TestLoginCorrectPasswordRejectedAfterIPUsernameFailures(t *testing.T) {
 }
 
 func TestLoginUsernameDelaySlowsFailuresWithoutLocking(t *testing.T) {
+	accounts.ResetAllSecurityRateLimits()
+	t.Cleanup(accounts.ResetAllSecurityRateLimits)
 	gin.SetMode(gin.TestMode)
 	previousLimiter := loginAttempts
 	loginAttempts = newLoginLimiter(1000, 15*time.Minute, 10_000)
@@ -246,6 +251,11 @@ func TestLoginUsernameDelaySlowsFailuresWithoutLocking(t *testing.T) {
 	t.Cleanup(func() { _ = accounts.DeleteAccountByUsername(username) })
 
 	for i := 0; i < 20; i++ {
+		// Model three 5-minute windows within the fork's 15-minute window.
+		if i == 7 || i == 14 {
+			accounts.ResetAllSecurityRateLimits()
+			fixed = fixed.Add(5 * time.Minute)
+		}
 		if w := postLogin(t, username, "wrong"); w.Code != http.StatusUnauthorized {
 			t.Fatalf("failed attempt %d status = %d, want 401", i+1, w.Code)
 		}

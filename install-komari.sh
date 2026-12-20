@@ -806,7 +806,6 @@ ASCII_ART
     show_progress
 }
 
-
 # 设置发布通道，结果写入全局变量 CHANNEL。
 select_channel() {
     local choice

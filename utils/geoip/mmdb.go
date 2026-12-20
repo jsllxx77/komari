@@ -30,9 +30,9 @@ type GeoIpRecord struct {
 	} `maxminddb:"country"`
 }
 
-// MaxMindGeoIPService 是 GeoIPService 接口的一个具体实现，
+// maxMindService 是 GeoIPService 接口的一个具体实现，
 // 它使用 MaxMind 数据库作为后端。
-type MaxMindGeoIPService struct {
+type maxMindService struct {
 	// maxMindDBReader 内部持有的 MaxMind 数据库读取器实例。
 	maxMindDBReader *maxminddb.Reader
 	// dbFilePath 是 MaxMind 数据库文件的路径。
@@ -42,15 +42,15 @@ type MaxMindGeoIPService struct {
 }
 
 // Name 返回服务的名称。
-func (s *MaxMindGeoIPService) Name() string {
+func (s *maxMindService) Name() string {
 	return "MaxMind"
 }
 
-// NewMaxMindGeoIPService 创建并返回一个 MaxMindGeoIPService 实例。
+// newMaxMindService 创建并返回一个 maxMindService 实例。
 // 它负责初始化服务，包括尝试加载或下载数据库。
-func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
+func newMaxMindService() (*maxMindService, error) {
 	dbFilePath := GeoIpFilePath
-	service := &MaxMindGeoIPService{
+	service := &maxMindService{
 		dbFilePath: dbFilePath,
 	}
 
@@ -77,9 +77,9 @@ func NewMaxMindGeoIPService() (*MaxMindGeoIPService, error) {
 }
 
 // initialize 初始化或重新加载 MaxMind 数据库。
-// 这是一个内部方法，供 NewMaxMindGeoIPService 调用。
+// 这是一个内部方法，供 newMaxMindService 调用。
 // 它会关闭现有连接（如果存在）并重新打开数据库文件。
-func (s *MaxMindGeoIPService) initialize() error {
+func (s *maxMindService) initialize() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.openLocked()
@@ -88,7 +88,7 @@ func (s *MaxMindGeoIPService) initialize() error {
 // openLocked 关闭现有 reader 并重新打开 s.dbFilePath。
 // 调用方必须已持有 s.mu 的写锁；这样 UpdateDatabase 可以在
 // 「关闭旧库 → 替换文件 → 打开新库」这一小段里复用同一套逻辑。
-func (s *MaxMindGeoIPService) openLocked() error {
+func (s *maxMindService) openLocked() error {
 	// 如果已存在数据库读取器，则先关闭它。
 	if s.maxMindDBReader != nil {
 		s.maxMindDBReader.Close()
@@ -106,7 +106,7 @@ func (s *MaxMindGeoIPService) openLocked() error {
 
 // GetGeoInfo 根据 IP 地址获取 MaxMind 的地理位置信息。
 // 它查询 MaxMind 数据库并将其特有的 GeoIpRecord 转换为通用的 GeoInfo 结构体。
-func (s *MaxMindGeoIPService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
+func (s *maxMindService) GetGeoInfo(ip net.IP) (*GeoInfo, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -145,7 +145,7 @@ const maxDatabaseBytes int64 = 200 << 20
 // 下载与校验都在锁外完成（网络耗时不能阻塞 GetGeoInfo），只有
 // 「关闭旧 reader → rename 替换 → 打开新库」这一小段持有写锁。这样任何
 // 失败路径都不会泄漏锁，也不会截断正在被读取的数据库文件。
-func (s *MaxMindGeoIPService) UpdateDatabase() error {
+func (s *maxMindService) UpdateDatabase() error {
 	// 下载放在锁外，并带上超时，避免无响应的服务端把更新流程永久挂住。
 	client := &http.Client{Timeout: 2 * time.Minute}
 	resp, err := client.Get(GeoIpUrl) // GeoIpUrl 是预定义的 MaxMind 数据库下载地址
@@ -158,7 +158,7 @@ func (s *MaxMindGeoIPService) UpdateDatabase() error {
 		return fmt.Errorf("failed to download MaxMind database: HTTP status %s", resp.Status)
 	}
 
-	// 确保数据目录存在（NewMaxMindGeoIPService 已处理，但这里再次确保以防直接调用）
+	// 确保数据目录存在（newMaxMindService 已处理，但这里再次确保以防直接调用）
 	dir := filepath.Dir(s.dbFilePath)
 	if err := os.MkdirAll(dir, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create data directory for MaxMind database update: %w", err)
@@ -221,7 +221,7 @@ func (s *MaxMindGeoIPService) UpdateDatabase() error {
 
 // Close 实现了 GeoIPService 接口的 Close 方法。
 // 它关闭 MaxMind 数据库读取器，释放文件句柄和其他资源。
-func (s *MaxMindGeoIPService) Close() error {
+func (s *maxMindService) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.maxMindDBReader != nil {

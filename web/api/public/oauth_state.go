@@ -6,18 +6,15 @@ package public
 // 取用并删除。浏览器 cookie 只负责把 state 带回来，不携带任何权限语义。
 
 import (
+	"sync"
 	"time"
 
-	"github.com/patrickmn/go-cache"
+	"github.com/komari-monitor/komari/internal/ttlcache"
 )
 
 const (
 	oauthIntentLogin = "login"
 	oauthIntentBind  = "bind"
-
-	// bindingIntentCookie 只在 /api/admin/oauth2/bind → /api/oauth 之间传递
-	// "本次是绑定"这一意图；真正的账号归属记录在服务端，见 oauthStateRecord。
-	bindingIntentCookie = "binding_external_account"
 )
 
 type oauthStateRecord struct {
@@ -25,13 +22,14 @@ type oauthStateRecord struct {
 	UserUUID string
 }
 
-var oauthStates = cache.New(10*time.Minute, 5*time.Minute)
+var oauthStates = ttlcache.New[string, oauthStateRecord](5 * time.Minute)
+var oauthStateMu sync.Mutex
 
 func rememberOAuthState(state string, record oauthStateRecord) {
 	if state == "" {
 		return
 	}
-	oauthStates.Set(state, record, cache.DefaultExpiration)
+	oauthStates.Set(state, record, ttlcache.DefaultExpiration)
 }
 
 // takeOAuthState 取出并删除 state 对应的记录；不存在时返回 false。
@@ -40,14 +38,12 @@ func takeOAuthState(state string) (oauthStateRecord, bool) {
 	if state == "" {
 		return oauthStateRecord{}, false
 	}
-	value, ok := oauthStates.Get(state)
+	oauthStateMu.Lock()
+	defer oauthStateMu.Unlock()
+	record, ok := oauthStates.Get(state)
 	if !ok {
 		return oauthStateRecord{}, false
 	}
 	oauthStates.Delete(state)
-	record, ok := value.(oauthStateRecord)
-	if !ok {
-		return oauthStateRecord{}, false
-	}
 	return record, true
 }

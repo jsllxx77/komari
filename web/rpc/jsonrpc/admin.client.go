@@ -8,10 +8,10 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/internal/metricstore"
 	"github.com/komari-monitor/komari/internal/trafficledger"
 	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/komari-monitor/komari/utils/notifier"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
 )
 
@@ -29,10 +29,18 @@ func init() {
 		Returns: "{ uuid: string, token: string }",
 	})
 	RegisterWithGroupAndMeta("editClient", rpc.RoleAdmin, adminEditClient, &rpc.MethodMeta{
-		Name:    "admin:editClient",
-		Summary: "Edit a client (partial update)",
+		Name:             "admin:editClient",
+		Summary:          "Edit a client (partial update)",
+		Description:      "Updates client fields such as name, group, tags, region, remark, public_remark, weight, hidden, billing fields, or traffic_limit.",
+		AdditionalParams: true,
 		Params: []rpc.ParamMeta{
 			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+			{Name: "name", Type: "string", Description: "Display name"},
+			{Name: "group", Type: "string", Description: "Group name"},
+			{Name: "tags", Type: "string", Description: "Comma/semicolon separated tags"},
+			{Name: "remark", Type: "string", Description: "Private admin remark"},
+			{Name: "public_remark", Type: "string", Description: "Public remark"},
+			{Name: "hidden", Type: "boolean", Description: "Hide node from guests"},
 		},
 		Returns: "null",
 	})
@@ -76,6 +84,9 @@ func init() {
 func auditActor(ctx context.Context) (uuid, ip string) {
 	if meta := rpc.MetaFromContext(ctx); meta != nil {
 		uuid = meta.UserUUID
+		if uuid == "" && meta.Principal != nil && meta.Principal.IsAPIKey {
+			uuid = meta.Principal.APIKeyID
+		}
 		ip = meta.RemoteIP
 	}
 	return uuid, ip
@@ -200,12 +211,15 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
 	existing, existingErr := clients.GetClientByUUID(params.UUID)
-	if err := trafficledger.DeleteClient(params.UUID); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client traffic ledger: "+err.Error(), nil)
+	// Delete the client row and traffic ledger row atomically. Only after that
+	// single transaction commits do we run runtime cleanup, alert resets,
+	// metric deletion, and audit logging; a failed deletion therefore leaves
+	// both rows intact and does not create an orphaned ledger or half-cleaned
+	// runtime state.
+	if err := trafficledger.DeleteClientWithRecord(ctx, params.UUID); err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client and traffic ledger: "+err.Error(), nil)
 	}
-	if err := clients.DeleteClient(params.UUID); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client"+err.Error(), nil)
-	}
+	notifier.ResetTrafficAlertState(params.UUID)
 	metricstore.DeleteEntityAsync(params.UUID)
 	actor, ip := auditActor(ctx)
 	clientLabel := params.UUID
@@ -271,7 +285,7 @@ func adminGetClientToken(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 }
 
 func adminClearRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	if err := records.DeleteAll(); err != nil {
+	if err := metricstore.DeleteAllRecords(ctx); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete Record"+err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)

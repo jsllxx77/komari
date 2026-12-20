@@ -30,7 +30,7 @@ func TestGetUserBySessionRejectsExpiredSession(t *testing.T) {
 
 	if err := dbcore.GetDBInstance().
 		Model(&models.Session{}).
-		Where("session = ?", session).
+		Where("session = ?", HashSessionToken(session)).
 		Update("expires", time.Now().UTC().Add(-time.Hour)).Error; err != nil {
 		t.Fatalf("expire session: %v", err)
 	}

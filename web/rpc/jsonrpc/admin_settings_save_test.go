@@ -26,7 +26,7 @@ func settingsTestSession(t *testing.T, username string, with2FA bool) string {
 	}
 	t.Cleanup(func() {
 		accounts.Forget2FAState(user.UUID)
-		_ = accounts.DeleteSessionsExcept(user.UUID, "")
+		_ = accounts.DeleteOtherSessions(user.UUID, "")
 		_ = accounts.DeleteAccountByUsername(username)
 	})
 	if with2FA {

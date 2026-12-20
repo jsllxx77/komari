@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -261,7 +262,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 			panic(native.GoError(vm, err))
 		}
 		data := buffer.Bytes(vm, moejs.Arg(args, 1))
-		if err := m.nodeWriteFile(path, data, fsMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
+		if err := m.nodeWriteFile(path, data, fsWriteFileMode(vm, moejs.Arg(args, 2), 0o666)); err != nil {
 			panic(native.GoError(vm, err))
 		}
 		return native.From(vm, moejs.Undefined()), nil
@@ -271,7 +272,7 @@ func (m *Module) Load(vm *moejs.Runtime, module *engine.Object) {
 		if err != nil {
 			panic(native.GoError(vm, err))
 		}
-		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsMode(vm, moejs.Arg(args, 2), 0o666))
+		file, err := m.nodeOpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, fsWriteFileMode(vm, moejs.Arg(args, 2), 0o666))
 		if err == nil {
 			_, writeErr := file.Write(buffer.Bytes(vm, moejs.Arg(args, 1)))
 			err = errors.Join(writeErr, file.Close())
@@ -710,6 +711,19 @@ func encodeFSData(vm *moejs.Runtime, data []byte, encoding string) moejs.Value {
 	}
 	return native.From(vm, buffer.EncodeBytes(vm, data, native.From(vm, encoding)))
 }
+
+// fsWriteFileMode resolves the file creation mode for writeFile/appendFile.
+// Under Node.js semantics, a string third argument specifies the text encoding
+// (e.g. "utf8"), never the file mode.
+func fsWriteFileMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileMode {
+	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
+		return fallback
+	}
+	if _, ok := native.Export(vm, value).(string); ok {
+		return fallback
+	}
+	return fsMode(vm, value, fallback)
+}
 func fsMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileMode {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
 		return fallback
@@ -721,23 +735,18 @@ func fsMode(vm *moejs.Runtime, value moejs.Value, fallback os.FileMode) os.FileM
 			return fallback
 		}
 	}
-	switch value.Type() {
-	case engine.TypeNumber:
-		number := value.AsNumber()
-		if math.IsNaN(number) || number < 0 || number > math.MaxUint32 {
-			return fallback
-		}
-		return os.FileMode(uint32(number))
-	case engine.TypeString:
-		// Node accepts an octal string as a mode. Any other string carries no
-		// mode: writeFile/appendFile take an encoding such as "utf8" in the
-		// same position, and treating it as mode 0 would create files that
-		// nobody but root can read back.
-		if mode, err := strconv.ParseUint(native.String(vm, value), 8, 32); err == nil {
+	if text, ok := native.Export(vm, value).(string); ok {
+		mode, err := strconv.ParseUint(strings.TrimSpace(text), 8, 32)
+		if err == nil {
 			return os.FileMode(mode)
 		}
+		return fallback
 	}
-	return fallback
+	n := native.Float(vm, value)
+	if math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > math.MaxUint32 {
+		return fallback
+	}
+	return os.FileMode(int64(n))
 }
 func fsAccessMode(vm *moejs.Runtime, value moejs.Value) int {
 	if native.IsNil(value) || value.IsUndefined() || value.IsNull() {
@@ -823,16 +832,23 @@ func (m *Module) registerFile(file *os.File) (int, error) {
 	m.fileID++
 	fd := m.fileID
 	m.fileMu.Unlock()
-	var resourceID uint64
-	resourceID = m.runtime.AddResource(func() {
-		m.removeFileResource(resourceID)
+	// AddResource may call the closer before it returns. Do not hold fileMu
+	// across that call; use it to serialize closure with publication instead.
+	// The closer captures the immutable fd, not AddResource's return value.
+	closed := false // guarded by fileMu
+	resourceID := m.runtime.AddResource(func() {
+		m.fileMu.Lock()
+		closed = true
+		delete(m.files, fd)
+		m.fileMu.Unlock()
 		_ = file.Close()
 	})
-	if resourceID == 0 {
+	m.fileMu.Lock()
+	if resourceID == 0 || closed {
+		m.fileMu.Unlock()
 		m.lifecycleMu.RUnlock()
 		return 0, errors.New("JavaScript runtime is closed")
 	}
-	m.fileMu.Lock()
 	m.files[fd] = nodeFileHandle{file: file, resourceID: resourceID}
 	if m.onFileOpen != nil {
 		m.onFileOpen(fd, file, resourceID)
@@ -840,19 +856,6 @@ func (m *Module) registerFile(file *os.File) (int, error) {
 	m.fileMu.Unlock()
 	m.lifecycleMu.RUnlock()
 	return fd, nil
-}
-func (m *Module) removeFileResource(resourceID uint64) {
-	if resourceID == 0 {
-		return
-	}
-	m.fileMu.Lock()
-	for fd, handle := range m.files {
-		if handle.resourceID == resourceID {
-			delete(m.files, fd)
-			break
-		}
-	}
-	m.fileMu.Unlock()
 }
 func fsOpenFlags(flags string) int {
 	switch flags {

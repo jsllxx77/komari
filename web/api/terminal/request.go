@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,8 +14,36 @@ import (
 	"github.com/komari-monitor/komari/web/api"
 )
 
-func dispatchTerminalRequest(uuid, id string) bool {
-	return agent_runtime.DispatchV2Event(uuid, v2.MethodAgentTerminal, v2.TerminalRequestParams{RequestID: id})
+func parseShellIntegrationQuery(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func parseTerminalRetentionQuery(values ...string) time.Duration {
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		seconds, err := strconv.Atoi(trimmed)
+		if err != nil || seconds <= 0 {
+			return 0
+		}
+		return clampTerminalRetention(time.Duration(seconds) * time.Second)
+	}
+	return 0
+}
+
+func dispatchTerminalRequest(uuid, id string, shellIntegration bool, retentionSeconds int) bool {
+	return agent_runtime.DispatchV2Event(uuid, v2.MethodAgentTerminal, v2.TerminalRequestParams{
+		RequestID:        id,
+		ShellIntegration: &shellIntegration,
+		RetentionSeconds: retentionSeconds,
+	})
 }
 
 func RequestTerminal(c *gin.Context) {
@@ -37,7 +66,7 @@ func RequestTerminal(c *gin.Context) {
 		// existing session is authorized by its owner below and must not require
 		// a fresh (and potentially expired) TOTP code.
 		if err := api.VerifySensitive2FA(c); err != nil {
-			api.RespondError(c, http.StatusUnauthorized, err.Error())
+			api.RespondSensitive2FAError(c, err)
 			return
 		}
 	} else {
@@ -81,7 +110,7 @@ func RequestTerminal(c *gin.Context) {
 			return
 		}
 		notifyAssigned(conn, id)
-		if !hasAgent && !hasAttachedAgent(id) && !dispatchTerminalRequest(uuid, id) {
+		if !hasAgent && !hasAttachedAgent(id) && !dispatchTerminalRequest(uuid, id, sessionShellIntegrationEnabled(id), sessionRetentionSeconds(id)) {
 			closeSession(id)
 			return
 		}
@@ -91,14 +120,18 @@ func RequestTerminal(c *gin.Context) {
 
 	// 新建一个终端连接
 	id = utils.GenerateRandomString(32)
+	shellIntegration := parseShellIntegrationQuery(c.Query("shell_integration"))
+	retention := parseTerminalRetentionQuery(c.Query("keepalive_seconds"), c.Query("retention_seconds"))
 	session := &TerminalSession{
-		UserUUID:        userID,
-		UUID:            uuid,
-		Browser:         conn,
-		BrowserClientID: clientID,
-		Agent:           nil,
-		RequesterIp:     c.ClientIP(),
-		CreatedAt:       time.Now(),
+		UserUUID:         userID,
+		UUID:             uuid,
+		Browser:          conn,
+		BrowserClientID:  clientID,
+		Agent:            nil,
+		RequesterIp:      c.ClientIP(),
+		CreatedAt:        time.Now(),
+		ShellIntegration: &shellIntegration,
+		Retention:        retention,
 	}
 
 	TerminalSessionsMutex.Lock()
@@ -111,7 +144,7 @@ func RequestTerminal(c *gin.Context) {
 	go pumpBrowserFrames(id, conn)
 	// assigned 让浏览器先拿到 request_id，此后任何一侧掉线都能用它重连。
 	notifyAssigned(conn, id)
-	if !dispatchTerminalRequest(uuid, id) {
+	if !dispatchTerminalRequest(uuid, id, shellIntegration, session.retentionSeconds()) {
 		closeSession(id)
 		return
 	}

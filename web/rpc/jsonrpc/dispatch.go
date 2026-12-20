@@ -49,11 +49,24 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 
 	// 命名空间权限校验:基于 Principal 的能力集(集合成员语义)。
 	if !rpc.CheckPrincipal(meta.Principal, req.Method) {
-
+		if meta.Principal != nil && meta.Principal.IsAPIKey && rpc.IsUserSessionOnly(req.Method) {
+			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied: this operation requires an interactive user session", nil)
+		}
+		if meta.Principal != nil && meta.Principal.IsAPIKey && rpc.RequiredRole(req.Method) == rpc.RoleAdmin {
+			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied: API key lacks required scope ("+rpc.RequiredScope(req.Method)+")", nil)
+		}
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
 	}
 
-	return rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), req.ID, req.Method, req.Params)
+	resp := rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), req.ID, req.Method, req.Params)
+	if meta.Principal != nil && meta.Principal.DataMasking && resp != nil {
+		if resp.Error == nil {
+			resp.Result = redactMaskedResult(req.Method, resp.Result)
+		} else if resp.Error.Message != "" {
+			resp.Error.Message = redactFreeformText(resp.Error.Message)
+		}
+	}
+	return resp
 }
 
 // OnInternalRequest 内部调用 RPC 方法（如服务端代码代发请求），仅携带权限分组。

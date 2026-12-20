@@ -1,6 +1,7 @@
 package public
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 
@@ -29,16 +30,17 @@ func TestOAuthStateIsSingleUse(t *testing.T) {
 	}
 }
 
-func TestOAuthCallbackStateUsesKSForQQ(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest("GET", "/api/oauth_callback?ks=ksvalue&state=statevalue&code=x", nil)
-
-	if got := oauthCallbackState(c, "qq"); got != "ksvalue" {
-		t.Fatalf("qq callback state = %q, want ksvalue", got)
-	}
-	if got := oauthCallbackState(c, "github"); got != "statevalue" {
-		t.Fatalf("github callback state = %q, want statevalue", got)
+func TestOAuthCallbackRejectsLegacyQQState(t *testing.T) {
+	setupOAuthTestRouter(t)
+	registerMockProvider(t)
+	for _, query := range []string{"ks=known", "ks=known&state=other"} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/api/oauth_callback?"+query, nil)
+		c.Request.AddCookie(&http.Cookie{Name: "oauth_state", Value: "known"})
+		OAuthCallback(c)
+		if w.Code != http.StatusBadRequest || hasSessionCookie(w) {
+			t.Fatalf("accepted legacy state: %d, %s", w.Code, w.Body.String())
+		}
 	}
 }

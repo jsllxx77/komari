@@ -13,7 +13,7 @@ import (
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
+
 	"github.com/komari-monitor/komari/web/api"
 )
 
@@ -49,13 +49,13 @@ func routerTestSession(t *testing.T, username string) (string, string) {
 	}
 	t.Cleanup(func() {
 		accounts.Forget2FAState(user.UUID)
-		_ = accounts.DeleteSessionsExcept(user.UUID, "")
+		_ = accounts.DeleteOtherSessions(user.UUID, "")
 		_ = accounts.DeleteAccountByUsername(username)
 	})
 	if err := accounts.Enable2Fa(user.UUID, routerTestTOTPSecret); err != nil {
 		t.Fatalf("enable 2fa: %v", err)
 	}
-	session, err := accounts.CreateSession(user.UUID, 3600, "test", "127.0.0.1", "password")
+	session, err := accounts.CreateSession(user.UUID, 3300, "test", "127.0.0.1", "password")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
@@ -94,8 +94,17 @@ func readTwoFactorStatus(t *testing.T, r *gin.Engine, session string) (enabled b
 			t.Fatalf("response is missing %q: %s", key, w.Body.String())
 		}
 	}
-	if len(body.Data) != 3 {
-		t.Fatalf("unexpected fields in %s", w.Body.String())
+	for _, key := range []string{"account_name", "recovery_codes_total", "recovery_codes_remaining", "issuer"} {
+		if _, ok := body.Data[key]; !ok {
+			t.Fatalf("missing 1.7.0 status field %s", key)
+		}
+	}
+	if raw, ok := body.Data["step_up_expires_at"]; ok {
+		var exp time.Time
+		var unix int64
+		if json.Unmarshal(raw, &exp) != nil || json.Unmarshal(body.Data["step_up_valid_until"], &unix) != nil || exp.Unix() != unix {
+			t.Fatalf("step-up formats differ: %s", w.Body.String())
+		}
 	}
 	_ = json.Unmarshal(body.Data["enabled"], &enabled)
 	_ = json.Unmarshal(body.Data["step_up_valid_until"], &validUntil)
@@ -105,27 +114,22 @@ func readTwoFactorStatus(t *testing.T, r *gin.Engine, session string) (enabled b
 
 func TestTwoFactorStatusReportsStepUpWindow(t *testing.T) {
 	r := newAdminTestEngine()
-	_, session := routerTestSession(t, "router-2fa-status")
+	uuid, session := routerTestSession(t, "router-2fa-status")
 
 	enabled, validUntil, window := readTwoFactorStatus(t, r, session)
-	if !enabled || validUntil != 0 || window != 600 {
+	if !enabled || validUntil != 0 || window != 300 {
 		t.Fatalf("before step-up: enabled=%v valid_until=%d window=%d", enabled, validUntil, window)
 	}
 
 	before := time.Now().Unix()
-	if err := accounts.MarkSessionMFAVerified(session); err != nil {
-		t.Fatalf("mark verified: %v", err)
-	}
+	accounts.GrantStepUp(session, uuid, "192.0.2.1")
 	_, validUntil, _ = readTwoFactorStatus(t, r, session)
-	if validUntil < before+600-1 || validUntil > time.Now().Unix()+600+1 {
-		t.Fatalf("valid_until = %d, want about %d", validUntil, before+600)
+	if validUntil < before+300-1 || validUntil > time.Now().Unix()+300+1 {
+		t.Fatalf("valid_until = %d, want about %d", validUntil, before+300)
 	}
 
-	// 窗口过期后回到 0。
-	old := time.Now().UTC().Add(-11 * time.Minute)
-	if err := dbcore.GetDBInstance().Model(&models.Session{}).Where("session = ?", session).Update("mfa_verified_at", old).Error; err != nil {
-		t.Fatalf("backdate: %v", err)
-	}
+	// 主动撤销后不再返回有效期。
+	accounts.RevokeStepUpBySession(session)
 	_, validUntil, _ = readTwoFactorStatus(t, r, session)
 	if validUntil != 0 {
 		t.Fatalf("expired window reported valid_until = %d", validUntil)
@@ -139,15 +143,15 @@ func TestTwoFactorStatusWithout2FAAndUnauthenticated(t *testing.T) {
 		t.Fatalf("create account: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = accounts.DeleteSessionsExcept(user.UUID, "")
+		_ = accounts.DeleteOtherSessions(user.UUID, "")
 		_ = accounts.DeleteAccountByUsername("router-2fa-status-off")
 	})
-	session, err := accounts.CreateSession(user.UUID, 3600, "test", "127.0.0.1", "password")
+	session, err := accounts.CreateSession(user.UUID, 3300, "test", "127.0.0.1", "password")
 	if err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	enabled, validUntil, window := readTwoFactorStatus(t, r, session)
-	if enabled || validUntil != 0 || window != 600 {
+	if enabled || validUntil != 0 || window != 300 {
 		t.Fatalf("without 2FA: enabled=%v valid_until=%d window=%d", enabled, validUntil, window)
 	}
 
@@ -170,10 +174,8 @@ func newFullTestEngine() *gin.Engine {
 
 func TestThemeSetAcceptsQueryAndJSONBody(t *testing.T) {
 	r := newFullTestEngine()
-	_, session := routerTestSession(t, "router-theme-set")
-	if err := accounts.MarkSessionMFAVerified(session); err != nil {
-		t.Fatalf("mark verified: %v", err)
-	}
+	uuid, session := routerTestSession(t, "router-theme-set")
+	accounts.GrantStepUp(session, uuid, "192.0.2.1")
 
 	send := func(target, body, site string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
@@ -247,16 +249,14 @@ func TestSensitiveRESTRoutesRequireStepUp(t *testing.T) {
 	}
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
-			_, session := routerTestSession(t, "router-stepup-"+strings.ReplaceAll(route.name, " ", "-"))
+			uuid, session := routerTestSession(t, "router-stepup-"+strings.ReplaceAll(route.name, " ", "-"))
 
 			w := serveWithSession(r, route.method, route.target, "", session)
 			if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "2FA code is required") {
 				t.Fatalf("without step-up: status=%d body=%s, want 401 2FA code is required", w.Code, w.Body.String())
 			}
 
-			if err := accounts.MarkSessionMFAVerified(session); err != nil {
-				t.Fatalf("mark verified: %v", err)
-			}
+			accounts.GrantStepUp(session, uuid, "192.0.2.1")
 			w = serveWithSession(r, route.method, route.target, "", session)
 			if w.Code == http.StatusUnauthorized || strings.Contains(w.Body.String(), "2FA code is required") {
 				t.Fatalf("fresh step-up window was rejected: status=%d body=%s", w.Code, w.Body.String())

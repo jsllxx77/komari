@@ -1,12 +1,12 @@
 package security
 
 import (
-	"crypto/subtle"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"github.com/komari-monitor/komari/internal/config"
+	"github.com/komari-monitor/komari/database/accounts"
 )
 
 func SplitAllowlist(raw string) []string {
@@ -64,13 +64,29 @@ func OriginInAllowlist(origin, rawAllowlist string) (matched bool, viaWildcard b
 }
 
 func IsAPIKeyRequest(r *http.Request) bool {
-	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey, "")
-	if err != nil || apiKeyConfig == "" || len(apiKeyConfig) < 12 {
+	if r == nil {
 		return false
 	}
-	// Constant-time comparison so the Authorization header cannot be recovered
-	// byte by byte from response timing. Lengths are not secret.
-	return subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+apiKeyConfig)) == 1
+	return IsAPIKeyRequestWithIP(r, remoteIPFromRequest(r))
+}
+
+func IsAPIKeyRequestWithIP(r *http.Request, clientIP string) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(clientIP) == "" {
+		clientIP = remoteIPFromRequest(r)
+	}
+	_, ok := accounts.AuthenticateAPIKey(r.Header.Get("Authorization"), clientIP, false)
+	return ok
+}
+
+func remoteIPFromRequest(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return strings.TrimSpace(r.RemoteAddr)
+	}
+	return strings.TrimSpace(host)
 }
 
 func IsAuthorizationPreflight(r *http.Request) bool {

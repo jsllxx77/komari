@@ -1,9 +1,12 @@
 package accounts
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/komari-monitor/komari/database/dbcore"
@@ -13,26 +16,115 @@ import (
 	"github.com/komari-monitor/komari/utils"
 	"github.com/komari-monitor/komari/utils/geoip"
 	"github.com/komari-monitor/komari/utils/messageSender"
+	"gorm.io/gorm"
 )
 
-// GetAllSessions 获取所有会话
-func GetAllSessions() (sessions []models.Session, err error) {
+const (
+	sessionHashPrefix     = "sha256:"
+	sessionPublicIDPrefix = "sess_"
+)
+
+// SessionInfo is the safe, non-secret representation of an active session
+// returned by administrative session-listing APIs.
+type SessionInfo struct {
+	ID              string    `json:"id"`
+	Session         string    `json:"session"`
+	UUID            string    `json:"uuid"`
+	UserAgent       string    `json:"user_agent"`
+	Ip              string    `json:"ip"`
+	LoginMethod     string    `json:"login_method"`
+	LatestOnline    time.Time `json:"latest_online"`
+	LatestUserAgent string    `json:"latest_user_agent"`
+	LatestIp        string    `json:"latest_ip"`
+	Expires         time.Time `json:"expires"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// HashSessionToken computes the stored SHA-256 representation of a raw session cookie.
+func HashSessionToken(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return sessionHashPrefix + hex.EncodeToString(sum[:])
+}
+
+// IsHashedSessionToken reports whether stored already uses the hashed format.
+func IsHashedSessionToken(stored string) bool {
+	return strings.HasPrefix(stored, sessionHashPrefix) && len(stored) == len(sessionHashPrefix)+64
+}
+
+func normalizeStoredSessionHash(stored string) string {
+	if stored == "" || IsHashedSessionToken(stored) {
+		return stored
+	}
+	return HashSessionToken(stored)
+}
+
+// SessionPublicIDFromHash derives a non-secret opaque identifier from a stored session hash.
+func SessionPublicIDFromHash(storedHash string) string {
+	normalized := normalizeStoredSessionHash(storedHash)
+	if normalized == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("komari-session-id:" + normalized))
+	return sessionPublicIDPrefix + hex.EncodeToString(sum[:12])
+}
+
+// SessionPublicID derives the public opaque session identifier for a raw session cookie.
+func SessionPublicID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return SessionPublicIDFromHash(HashSessionToken(raw))
+}
+
+func sessionToInfo(s models.Session) SessionInfo {
+	publicID := SessionPublicIDFromHash(s.Session)
+	return SessionInfo{
+		ID:              publicID,
+		Session:         publicID,
+		UUID:            s.UUID,
+		UserAgent:       s.UserAgent,
+		Ip:              s.Ip,
+		LoginMethod:     s.LoginMethod,
+		LatestOnline:    s.LatestOnline,
+		LatestUserAgent: s.LatestUserAgent,
+		LatestIp:        s.LatestIp,
+		Expires:         s.Expires,
+		CreatedAt:       s.CreatedAt,
+	}
+}
+
+// GetAllSessions 获取所有会话（内部数据库记录，包含哈希后的 session 键）
+func GetAllSessions() ([]models.Session, error) {
 	db := dbcore.GetDBInstance()
-	err = db.Find(&sessions).Error
+	var sessions []models.Session
+	return sessions, db.Find(&sessions).Error
+}
+
+// GetAllSessionInfos 获取所有会话的安全脱敏视图（不含明文会话令牌与数据库哈希）
+func GetAllSessionInfos() ([]SessionInfo, error) {
+	sessions, err := GetAllSessions()
 	if err != nil {
 		return nil, err
 	}
-	return sessions, nil
+	infos := make([]SessionInfo, 0, len(sessions))
+	for _, s := range sessions {
+		infos = append(infos, sessionToInfo(s))
+	}
+	return infos, nil
 }
 
-// CreateSession 创建新会话
+// CreateSession 创建新会话，数据库仅保存哈希，返回供 Cookie 使用的明文令牌
 func CreateSession(uuid string, expires int, userAgent, ip, login_method string) (string, error) {
 	db := dbcore.GetDBInstance()
 	session := utils.GenerateRandomString(32)
+	sessionHash := HashSessionToken(session)
 
 	sessionRecord := models.Session{
 		UUID:         uuid,
-		Session:      session,
+		Session:      sessionHash,
 		Expires:      time.Now().UTC().Add(time.Duration(expires) * time.Second),
 		UserAgent:    userAgent,
 		Ip:           ip,
@@ -57,19 +149,17 @@ func CreateSession(uuid string, expires int, userAgent, ip, login_method string)
 		}
 	}()
 
-	err := db.Create(&sessionRecord).Error
-	if err != nil {
-		return "", err
-	}
-	return session, nil
+	return session, db.Create(&sessionRecord).Error
 }
 
-// GetSession 根据会话 ID 获取 UUID
-func GetSession(session string) (uuid string, err error) {
+// GetSession 根据原始会话令牌获取 UUID
+func GetSession(session string) (string, error) {
+	if session == "" {
+		return "", gorm.ErrRecordNotFound
+	}
 	db := dbcore.GetDBInstance()
 	var sessionRecord models.Session
-	err = db.Where("session = ?", session).First(&sessionRecord).Error
-	if err != nil {
+	if err := db.Where("session = ?", HashSessionToken(session)).First(&sessionRecord).Error; err != nil {
 		return "", err
 	}
 
@@ -82,73 +172,108 @@ func GetSession(session string) (uuid string, err error) {
 	return sessionRecord.UUID, nil
 }
 
-// GetUserBySession 根据会话 ID 获取用户。会话有效性（存在且未过期）由
-// GetSession 负责检查，过期会话会被删除，因此这里不会返回已过期的登录态。
 func GetUserBySession(session string) (models.User, error) {
-	uuid, err := GetSession(session)
-	if err != nil {
+	if session == "" {
+		return models.User{}, gorm.ErrRecordNotFound
+	}
+	var sessionRecord models.Session
+	if err := dbcore.GetDBInstance().Where("session = ?", HashSessionToken(session)).First(&sessionRecord).Error; err != nil {
 		return models.User{}, err
 	}
-	return GetUserByUUID(uuid)
+	if time.Now().UTC().After(sessionRecord.Expires) {
+		_ = DeleteSession(session)
+		return models.User{}, errors.New("session expired")
+	}
+	return GetUserByUUID(sessionRecord.UUID)
 }
 
-// DeleteSession 删除指定会话
+// DeleteSession 根据原始会话令牌删除指定会话
 func DeleteSession(session string) error {
+	if session == "" {
+		return nil
+	}
+	hash := HashSessionToken(session)
+	RevokeStepUpBySession(hash)
 	db := dbcore.GetDBInstance()
-	return db.Where("session = ?", session).Delete(&models.Session{}).Error
+	return db.Where("session = ?", hash).Delete(&models.Session{}).Error
+}
+
+// DeleteSessionByIdentifier deletes a session identified by its public opaque
+// session ID (returned by admin:getSessions) or, for compatibility, a raw
+// session token. Returns the deleted record metadata if found.
+func DeleteSessionByIdentifier(identifier string) (*models.Session, bool, error) {
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" {
+		return nil, false, nil
+	}
+	db := dbcore.GetDBInstance()
+	var target *models.Session
+
+	// Fast path: match raw token hash directly if caller supplied raw token.
+	if !strings.HasPrefix(identifier, sessionPublicIDPrefix) {
+		var rec models.Session
+		if err := db.Where("session = ?", HashSessionToken(identifier)).Limit(1).Find(&rec).Error; err != nil {
+			return nil, false, err
+		}
+		if rec.Session != "" {
+			target = &rec
+		}
+	}
+
+	if target == nil {
+		var all []models.Session
+		if err := db.Find(&all).Error; err != nil {
+			return nil, false, err
+		}
+		for i := range all {
+			if SessionPublicIDFromHash(all[i].Session) == identifier {
+				target = &all[i]
+				break
+			}
+		}
+	}
+
+	if target == nil {
+		return nil, false, nil
+	}
+
+	RevokeStepUpBySession(target.Session)
+	if err := db.Where("session = ?", target.Session).Delete(&models.Session{}).Error; err != nil {
+		return nil, false, err
+	}
+	return target, true, nil
 }
 
 func DeleteAllSessions() error {
+	RevokeAllStepUps()
 	db := dbcore.GetDBInstance()
 	return db.Where("1 = 1").Delete(&models.Session{}).Error
 }
 
-// DeleteSessionsExcept 删除指定用户除 keep 之外的所有会话。
-// 用于启用 2FA、修改密码等场景撤销可能已被他人持有的旧会话。
-func DeleteSessionsExcept(uuid, keep string) error {
-	if uuid == "" {
-		return errors.New("uuid is required")
+// DeleteOtherSessions revokes all sessions belonging to userUUID except keepSession.
+func DeleteOtherSessions(userUUID, keepSession string) error {
+	if userUUID == "" {
+		return nil
 	}
 	db := dbcore.GetDBInstance()
-	query := db.Where("uuid = ?", uuid)
-	if keep != "" {
-		query = query.Where("session <> ?", keep)
+	keepHash := HashSessionToken(keepSession)
+	q := db.Where("uuid = ?", userUUID)
+	if keepHash != "" {
+		q = q.Where("session != ?", keepHash)
 	}
-	return query.Delete(&models.Session{}).Error
-}
-
-// MarkSessionMFAVerified 记录该会话最近一次通过 TOTP 校验的时间。
-// 敏感操作的 step-up 窗口以此为准，避免每个操作都要求重新输入验证码。
-func MarkSessionMFAVerified(session string) error {
-	if session == "" {
-		return errors.New("session is required")
+	if err := q.Delete(&models.Session{}).Error; err != nil {
+		return err
 	}
-	db := dbcore.GetDBInstance()
-	now := time.Now().UTC()
-	return db.Model(&models.Session{}).
-		Where("session = ?", session).
-		Update("mfa_verified_at", now).Error
-}
-
-// SessionMFAVerifiedAt 返回该会话最近一次通过 TOTP 校验的时间。
-func SessionMFAVerifiedAt(session string) (time.Time, bool, error) {
-	if session == "" {
-		return time.Time{}, false, errors.New("session is required")
-	}
-	db := dbcore.GetDBInstance()
-	var record models.Session
-	if err := db.Select("mfa_verified_at").Where("session = ?", session).First(&record).Error; err != nil {
-		return time.Time{}, false, err
-	}
-	if record.MfaVerifiedAt == nil || record.MfaVerifiedAt.IsZero() {
-		return time.Time{}, false, nil
-	}
-	return record.MfaVerifiedAt.UTC(), true, nil
+	RevokeOtherStepUpsForUser(userUUID, keepHash)
+	return nil
 }
 
 func UpdateLatest(session, useragent, ip string) error {
+	if session == "" {
+		return nil
+	}
 	db := dbcore.GetDBInstance()
-	return db.Model(&models.Session{}).Where("session = ?", session).Updates(map[string]interface{}{
+	return db.Model(&models.Session{}).Where("session = ?", HashSessionToken(session)).Updates(map[string]interface{}{
 		"latest_online":     time.Now().UTC(),
 		"latest_user_agent": useragent,
 		"latest_ip":         ip,

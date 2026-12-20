@@ -21,23 +21,23 @@ import (
 func TestSessionIDIsStableHashPrefix(t *testing.T) {
 	const token = "session-token-for-id-check"
 
-	sum := sha256.Sum256([]byte(token))
-	want := hex.EncodeToString(sum[:])[:16]
+	sum := sha256.Sum256([]byte("komari-session-id:" + accounts.HashSessionToken(token)))
+	want := "sess_" + hex.EncodeToString(sum[:12])
 
-	got := sessionID(token)
+	got := accounts.SessionPublicID(token)
 	if got != want {
-		t.Fatalf("sessionID(%q) = %q, want %q", token, got, want)
+		t.Fatalf("accounts.SessionPublicID(%q) = %q, want %q", token, got, want)
 	}
-	if len(got) != 16 {
-		t.Fatalf("sessionID length = %d, want 16 hex chars", len(got))
+	if len(got) != 29 {
+		t.Fatalf("sessionID length = %d, want sess_ plus 24 hex chars", len(got))
 	}
 	if got == token {
 		t.Fatal("sessionID must not equal the plaintext token")
 	}
-	if again := sessionID(token); again != got {
+	if again := accounts.SessionPublicID(token); again != got {
 		t.Fatalf("sessionID is not deterministic: %q != %q", again, got)
 	}
-	if sessionID("another-token") == got {
+	if accounts.SessionPublicID("another-token") == got {
 		t.Fatal("different sessions must not share an id in this test fixture")
 	}
 }
@@ -61,12 +61,12 @@ func TestAdminGetSessionsDoesNotLeakPlaintextSession(t *testing.T) {
 	if !ok {
 		t.Fatalf("result type = %T, want map[string]any", result)
 	}
-	// 顶层旧的 current 字段保存的就是明文 token，必须不再出现。
-	if _, exists := res["current"]; exists {
-		t.Fatal("top-level `current` must not be returned (it used to leak the plaintext token)")
+	// The current identifier must be non-replayable and match the active session.
+	if res["current"] != accounts.SessionPublicID(currentToken) {
+		t.Fatal("current must be the public ID, never a raw session token")
 	}
 
-	// 整个响应序列化后不得出现任一明文 session，也不得有 `session` 字段。
+	// 整个响应序列化后不得出现任一明文 session，也不得返回可重放的存储值。
 	raw, err := json.Marshal(result)
 	if err != nil {
 		t.Fatalf("marshal result: %v", err)
@@ -76,8 +76,10 @@ func TestAdminGetSessionsDoesNotLeakPlaintextSession(t *testing.T) {
 			t.Fatalf("response leaked a plaintext session token: %s", raw)
 		}
 	}
-	if strings.Contains(string(raw), `"session"`) {
-		t.Fatalf("response still contains a `session` field: %s", raw)
+	for _, token := range []string{currentToken, otherToken} {
+		if strings.Contains(string(raw), accounts.HashSessionToken(token)) {
+			t.Fatal("session response contains a stored hash")
+		}
 	}
 
 	data, ok := res["data"].([]sessionResponse)
@@ -86,10 +88,13 @@ func TestAdminGetSessionsDoesNotLeakPlaintextSession(t *testing.T) {
 	}
 	var currentResp, otherResp *sessionResponse
 	for i := range data {
+		if data[i].Session != data[i].ID || !strings.HasPrefix(data[i].ID, "sess_") {
+			t.Fatalf("expected only public session IDs, got %+v", data[i])
+		}
 		switch data[i].ID {
-		case sessionID(currentToken):
+		case accounts.SessionPublicID(currentToken):
 			currentResp = &data[i]
-		case sessionID(otherToken):
+		case accounts.SessionPublicID(otherToken):
 			otherResp = &data[i]
 		}
 	}
@@ -116,7 +121,7 @@ func TestAdminDeleteSessionByID(t *testing.T) {
 	keep := createSessionTestSession(t, user.UUID, "delete-by-id-keep")
 
 	_, jerr := adminDeleteSession(context.Background(), &rpc.JsonRpcRequest{
-		Params: map[string]any{"id": sessionID(target)},
+		Params: map[string]any{"id": accounts.SessionPublicID(target)},
 	})
 	if jerr != nil {
 		t.Fatalf("delete by id returned error: %+v", jerr)

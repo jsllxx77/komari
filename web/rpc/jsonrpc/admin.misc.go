@@ -2,8 +2,7 @@ package jsonrpc
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +18,6 @@ import (
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
 	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/internal/lifecycle"
@@ -40,14 +38,13 @@ func init() {
 	RegisterWithGroupAndMeta("getSessions", rpc.RoleAdmin, adminGetSessions, &rpc.MethodMeta{
 		Name:    "admin:getSessions",
 		Summary: "List all login sessions (plaintext session is never returned)",
-		Returns: "{ data: Session[] } where Session = { id, ...fields, current }",
+		Returns: "{ current: public ID, data: Session[] }",
 	})
 	RegisterWithGroupAndMeta("deleteSession", rpc.RoleAdmin, adminDeleteSession, &rpc.MethodMeta{
 		Name:    "admin:deleteSession",
-		Summary: "Delete a session by opaque id (or, transitionally, by plaintext token)",
+		Summary: "Delete a session by public session ID",
 		Params: []rpc.ParamMeta{
-			{Name: "id", Type: "string", Required: false, Description: "Opaque session id from admin:getSessions"},
-			{Name: "session", Type: "string", Required: false, Description: "Deprecated plaintext session token"},
+			{Name: "session", Type: "string", Required: true, Description: "Opaque session identifier returned by admin:getSessions"},
 		},
 		Returns: "null",
 	})
@@ -67,9 +64,11 @@ func init() {
 		Returns: "{ last_run_version: string | null }",
 	})
 	RegisterWithGroupAndMeta("editSettings", rpc.RoleAdmin, adminEditSettings, &rpc.MethodMeta{
-		Name:    "admin:editSettings",
-		Summary: "Update settings (partial)",
-		Returns: "null | { restart_required: true, guide_path: string }",
+		Name:             "admin:editSettings",
+		Summary:          "Update settings (partial)",
+		Description:      "Pass setting key/value pairs directly in the parameter object.",
+		AdditionalParams: true,
+		Returns:          "null | { restart_required: true, guide_path: string }",
 	})
 	RegisterWithGroupAndMeta("revealSecret", rpc.RoleAdmin, adminRevealSecret, &rpc.MethodMeta{
 		Name:    "admin:revealSecret",
@@ -85,8 +84,13 @@ func init() {
 		Returns: "null",
 	})
 	RegisterWithGroupAndMeta("orderClients", rpc.RoleAdmin, adminOrderClients, &rpc.MethodMeta{
-		Name:    "admin:orderClients",
-		Summary: "Reorder clients (map of uuid->weight)",
+		Name:             "admin:orderClients",
+		Summary:          "Reorder clients (map of uuid->weight)",
+		Description:      "Pass either { \"<uuid>\": <weight> } directly or { \"order\": { \"<uuid>\": <weight> } }.",
+		AdditionalParams: true,
+		Params: []rpc.ParamMeta{
+			{Name: "order", Type: "object", Description: "Optional wrapper map of client UUID -> integer weight"},
+		},
 		Returns: "null",
 	})
 }
@@ -95,102 +99,57 @@ func init() {
 // 它故意不含明文 session：前端只拿到稳定、不可逆的 id 与 current 标记，
 // 即使响应被读取也无法据此伪造或复用一个可用的会话 token。
 type sessionResponse struct {
-	ID              string     `json:"id"`
-	UUID            string     `json:"uuid"`
-	UserAgent       string     `json:"user_agent"`
-	IP              string     `json:"ip"`
-	LoginMethod     string     `json:"login_method"`
-	LatestOnline    time.Time  `json:"latest_online"`
-	LatestUserAgent string     `json:"latest_user_agent"`
-	LatestIP        string     `json:"latest_ip"`
-	Expires         time.Time  `json:"expires"`
-	MfaVerifiedAt   *time.Time `json:"mfa_verified_at"`
-	CreatedAt       time.Time  `json:"created_at"`
-	Current         bool       `json:"current"`
-}
-
-// sessionID 计算会话的对外标识：hex(sha256(session)) 取前 16 个十六进制字符
-// （64 位）。只是哈希前缀，无法从 id 反推出明文 token；同一 session 结果稳定。
-func sessionID(session string) string {
-	sum := sha256.Sum256([]byte(session))
-	return hex.EncodeToString(sum[:])[:16]
+	accounts.SessionInfo
+	Current bool `json:"current"`
 }
 
 func adminGetSessions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	ss, err := accounts.GetAllSessions()
+	ss, err := accounts.GetAllSessionInfos()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve sessions: "+err.Error(), nil)
 	}
 	current := ""
-	if meta := rpc.MetaFromContext(ctx); meta != nil {
-		current = meta.SessionToken
+	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.SessionToken != "" {
+		current = accounts.SessionPublicID(meta.SessionToken)
 	}
 	data := make([]sessionResponse, 0, len(ss))
 	for _, s := range ss {
-		data = append(data, sessionResponse{
-			ID:              sessionID(s.Session),
-			UUID:            s.UUID,
-			UserAgent:       s.UserAgent,
-			IP:              s.Ip,
-			LoginMethod:     s.LoginMethod,
-			LatestOnline:    s.LatestOnline,
-			LatestUserAgent: s.LatestUserAgent,
-			LatestIP:        s.LatestIp,
-			Expires:         s.Expires,
-			MfaVerifiedAt:   s.MfaVerifiedAt,
-			CreatedAt:       s.CreatedAt,
-			Current:         current != "" && s.Session == current,
-		})
+		data = append(data, sessionResponse{SessionInfo: s, Current: current != "" && s.ID == current})
 	}
-	return map[string]any{"data": data}, nil
+	return map[string]any{"data": data, "current": current}, nil
 }
 
-// adminDeleteSession 删除一个会话。优先按 admin:getSessions 返回的不透明 id
-// （服务端遍历现存会话比对）删除；过渡期仍接受明文 session，保持旧行为。
 func adminDeleteSession(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		Session string `json:"session"`
 		ID      string `json:"id"`
 	}
 	if err := req.BindParams(&params); err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid request body: "+err.Error(), nil)
+		return nil, rpc.MakeError(rpc.InvalidParams, "invalid session identifier", nil)
 	}
-	target := strings.TrimSpace(params.Session)
-	id := strings.TrimSpace(params.ID)
-	if target == "" && id == "" {
-		return nil, rpc.MakeError(rpc.InvalidParams, "session or id is required", nil)
+	identifier := strings.TrimSpace(params.Session)
+	if identifier == "" {
+		identifier = strings.TrimSpace(params.ID)
 	}
-
-	var existing models.Session
-	found := false
-	if id != "" {
-		// 只信任服务端现存的 session 列表：用 id 反查真实 token 后再删除。
-		ss, err := accounts.GetAllSessions()
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve sessions: "+err.Error(), nil)
-		}
-		for _, s := range ss {
-			if strings.EqualFold(sessionID(s.Session), id) {
-				existing = s
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, rpc.MakeError(rpc.InvalidParams, "session not found", nil)
-		}
-		target = existing.Session
-	} else {
-		found = dbcore.GetDBInstance().Where("session = ?", target).Limit(1).Find(&existing).RowsAffected > 0
+	if identifier == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "session is required", nil)
 	}
-
-	if err := accounts.DeleteSession(target); err != nil {
+	existing, found, err := accounts.DeleteSessionByIdentifier(identifier)
+	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete session: "+err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)
-	// 审计日志只记录不透明 id，不写入 token 的任何片段。
-	parts := []string{"Delete session: id=" + sessionID(target)}
-	if found {
+	if !found && params.ID != "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "unknown session id", nil)
+	}
+	displayID := identifier
+	if found && existing != nil {
+		displayID = accounts.SessionPublicIDFromHash(existing.Session)
+	} else {
+		displayID = auditlog.MaskToken(identifier)
+	}
+	parts := []string{"Delete session: session=" + displayID}
+	if found && existing != nil {
 		if userLabel := auditlog.FormatUserUUID(existing.UUID); userLabel != "" {
 			parts = append(parts, "user="+userLabel)
 		}
@@ -244,6 +203,7 @@ var sensitiveSettingKeys = map[string]struct{}{
 	config.WsAllowedOriginsKey:       {},
 	config.PrivateSiteKey:            {},
 	config.SSRFProtectionEnabledKey:  {},
+	config.MCPEnabledKey:             {},
 	config.CustomHeadKey:             {},
 	config.CustomBodyKey:             {},
 	config.ScriptDomainKey:           {},
@@ -384,7 +344,7 @@ func sensitiveSettingsChanged(cfg, current map[string]interface{}) bool {
 }
 
 // adminRevealSecret 返回密钥类配置的明文。方法已标记为敏感操作：需要 2FA
-// 或 10 分钟内的 step-up 窗口。每次读取都写审计日志。
+// 或 有效的 step-up 窗口。每次读取都写审计日志。
 func adminRevealSecret(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
 		Key string `json:"key"`
@@ -443,7 +403,7 @@ func adminEditSettings(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	stripMaskedSecrets(cfg)
 	twoFACode := takeSettingsTwoFactorCode(ctx, cfg)
 
-	// 真正修改了认证/授权/注入相关配置时，需要敏感操作二次验证（或 10 分钟内的 step-up 窗口）。
+	// 真正修改了认证/授权/注入相关配置时，需要敏感操作二次验证（或 有效的 step-up 窗口）。
 	current, err := config.GetAll()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to get settings: "+err.Error(), nil)
@@ -689,8 +649,7 @@ func toInt(v any, fallback int) int {
 }
 
 func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-
-	records.DeleteAll()
+	metricstore.DeleteAllRecords(ctx)
 	tasks.DeleteAllPingRecords()
 	actor, ip := auditActor(ctx)
 	auditlog.Log(ip, actor, "Clear all load and ping records (all clients)", "warn")
@@ -700,7 +659,13 @@ func adminClearAllRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc
 func adminOrderClients(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var order map[string]int
 	if err := req.BindParams(&order); err != nil {
-		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		var wrapped struct {
+			Order map[string]int `json:"order"`
+		}
+		if err2 := req.BindParams(&wrapped); err2 != nil || wrapped.Order == nil {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing request body: "+err.Error(), nil)
+		}
+		order = wrapped.Order
 	}
 	db := dbcore.GetDBInstance()
 	for uuid, weight := range order {

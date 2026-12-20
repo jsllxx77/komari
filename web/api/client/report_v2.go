@@ -5,11 +5,11 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"errors"
-	logger "github.com/komari-monitor/komari/utils/log"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,12 +17,22 @@ import (
 	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/tasks"
 	v2 "github.com/komari-monitor/komari/protocol/v2"
+	logger "github.com/komari-monitor/komari/utils/log"
 	"github.com/komari-monitor/komari/utils/notifier"
 	agent_runtime "github.com/komari-monitor/komari/web/agent"
 	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/connection"
 	"github.com/komari-monitor/komari/web/filemanager"
 )
+
+var gzipReaderPool sync.Pool
+
+type inboundV2Request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	ID      any             `json:"id,omitempty"`
+}
 
 const (
 	// maxAgentCompressedBody caps the bytes an agent may put on the wire
@@ -53,12 +63,23 @@ func readBodyWithLimits(w http.ResponseWriter, r *http.Request, maxCompressed, m
 	body := http.MaxBytesReader(w, r.Body, maxCompressed)
 	var src io.Reader = body
 	if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
-		zr, err := gzip.NewReader(body)
-		if err != nil {
+		zr, _ := gzipReaderPool.Get().(*gzip.Reader)
+		if zr == nil {
+			var err error
+			zr, err = gzip.NewReader(body)
+			if err != nil {
+				return nil, err
+			}
+		} else if err := zr.Reset(body); err != nil {
 			return nil, err
 		}
-		defer zr.Close()
 		src = zr
+		defer func() {
+			if zr.Close() == nil {
+				_ = zr.Reset(bytes.NewReader(nil))
+				gzipReaderPool.Put(zr)
+			}
+		}()
 	}
 	data, err := io.ReadAll(io.LimitReader(src, maxDecompressed+1))
 	if err != nil {
@@ -81,18 +102,18 @@ func bodyReadErrorStatus(err error) int {
 	return http.StatusBadRequest
 }
 
-func bindV2Params[T any](raw any, target *T) error {
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return err
+func bindV2Params[T any](raw json.RawMessage, target *T) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
 	}
-	return json.Unmarshal(b, target)
+	return json.Unmarshal(trimmed, target)
 }
 
 // handleV2RPC dispatches one v2 JSON-RPC request. markPresence mirrors the
 // transport: HTTP POST bodies refresh the POST presence session, while frames
 // arriving over WebSocket must leave presence to the connection lifecycle.
-func handleV2RPC(uuid string, req v2.Request, allowWait, markPresence bool) v2.Response {
+func handleV2RPC(uuid string, req inboundV2Request, allowWait, markPresence bool) v2.Response {
 	if req.JSONRPC != v2.Version {
 		return v2.Error(req.ID, -32600, "invalid jsonrpc version", nil)
 	}
@@ -186,7 +207,7 @@ func UploadV2RPC(c *gin.Context) {
 		c.JSON(bodyReadErrorStatus(err), v2.Error(nil, -32700, "invalid compressed body", err.Error()))
 		return
 	}
-	var req v2.Request
+	var req inboundV2Request
 	if err := json.Unmarshal(bytesBody, &req); err != nil {
 		c.JSON(http.StatusBadRequest, v2.Error(nil, -32700, "parse error", err.Error()))
 		return
@@ -258,7 +279,7 @@ func WebSocketV2RPC(c *gin.Context) {
 			return
 		}
 		message = bytes.TrimSpace(message)
-		var req v2.Request
+		var req inboundV2Request
 		if err := json.Unmarshal(message, &req); err != nil {
 			conn.WriteJSON(v2.Error(nil, -32700, "parse error", err.Error()))
 			continue

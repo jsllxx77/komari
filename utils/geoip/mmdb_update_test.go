@@ -11,12 +11,12 @@ import (
 	"time"
 )
 
-// newTestService 构造一个不依赖 NewMaxMindGeoIPService 的服务实例，
+// newTestService 构造一个不依赖 newMaxMindService 的服务实例，
 // 数据库路径指向临时目录，避免污染真实 ./data。
-func newTestService(t *testing.T) (*MaxMindGeoIPService, string) {
+func newTestService(t *testing.T) (*maxMindService, string) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "GeoLite2-Country.mmdb")
-	return &MaxMindGeoIPService{dbFilePath: dbPath}, dbPath
+	return &maxMindService{dbFilePath: dbPath}, dbPath
 }
 
 // TestUpdateDatabaseFailureKeepsServiceUsable 验证更新失败后锁不会泄漏：

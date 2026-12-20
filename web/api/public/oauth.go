@@ -3,155 +3,353 @@ package public
 import (
 	"crypto/subtle"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/database/auditlog"
 	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/utils"
+	"github.com/komari-monitor/komari/web/api"
 	"github.com/komari-monitor/komari/web/oauth"
 )
 
-// /api/oauth
-func OAuth(c *gin.Context) {
-	OAuthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
-	if !OAuthEnabled {
-		c.JSON(403, gin.H{"status": "error", "error": "OAuth is not enabled"})
-		return
-	}
+const oauth2FACookieName = "oauth_2fa_token"
 
-	authURL, state := oauth.CurrentProvider().GetAuthorizationURL(utils.GetCallbackURL(c))
-	if state == "" || authURL == "" {
-		c.JSON(502, gin.H{"status": "error", "error": "Failed to start OAuth flow"})
-		return
-	}
-
-	// 默认是登录；只有带着"刚通过校验的本人会话"的绑定请求才会被记成绑定。
-	record := oauthStateRecord{Kind: oauthIntentLogin}
-	if bindUUID, err := c.Cookie(bindingIntentCookie); err == nil && bindUUID != "" {
-		session, _ := c.Cookie("session_token")
-		if user, err := accounts.GetUserBySession(session); err == nil && user.UUID == bindUUID {
-			record = oauthStateRecord{Kind: oauthIntentBind, UserUUID: bindUUID}
-		}
-		// 意图只对这一次授权有效。
-		c.SetCookie(bindingIntentCookie, "", -1, "/", "", utils.GetScheme(c) == "https", true)
-	}
-	rememberOAuthState(state, record)
-
-	c.SetCookie("oauth_state", state, 3600, "/", "", utils.GetScheme(c) == "https", true)
-
-	c.Redirect(302, authURL)
+func setOAuthCookie(c *gin.Context, name, value string, maxAge int) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     "/",
+		MaxAge:   maxAge,
+		Secure:   utils.GetScheme(c) == "https",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
-// oauthCallbackState 从回调里取出与 cookie 中比对用的 state。
-// QQ 走聚合登录平台，state 不在它回传的 url 里，所以我们把它放进自己的
-// redirect_uri（?ks=...），由平台原样带回。
-func oauthCallbackState(c *gin.Context, providerName string) string {
-	if providerName == "qq" {
-		return c.Query("ks")
+// /api/oauth
+func OAuth(c *gin.Context) {
+	oauthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	if !oauthEnabled {
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "OAuth is not enabled"})
+		return
 	}
-	return c.Query("state")
+	provider := oauth.CurrentProvider()
+	if provider == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "OAuth provider is not configured"})
+		return
+	}
+
+	authURL, state := provider.GetAuthorizationURL(utils.GetCallbackURL(c))
+	if authURL == "" || state == "" {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to initialize OAuth authorization URL"})
+		return
+	}
+
+	rememberOAuthState(state, oauthStateRecord{Kind: oauthIntentLogin})
+	setOAuthCookie(c, "oauth_state", state, int(oauth.FlowStateTTL.Seconds()))
+	c.Redirect(http.StatusFound, authURL)
 }
 
 // /api/oauth_callback
 func OAuthCallback(c *gin.Context) {
-	if enabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false); !enabled {
-		c.JSON(403, gin.H{"status": "error", "error": "OAuth is not enabled"})
-		return
-	}
-
-	// 验证 state 防止 CSRF：cookie 里的值必须与本次回调带回的值一致。
+	// 始终先清除一次性 Cookie
 	state, _ := c.Cookie("oauth_state")
-	c.SetCookie("oauth_state", "", -1, "/", "", utils.GetScheme(c) == "https", true)
+	setOAuthCookie(c, "oauth_state", "", -1)
+	setOAuthCookie(c, "binding_external_account", "", -1)
 
-	providerName := oauth.CurrentProvider().GetName()
-	returnedState := oauthCallbackState(c, providerName)
-	if state == "" || returnedState == "" || subtle.ConstantTimeCompare([]byte(state), []byte(returnedState)) != 1 {
-		c.JSON(400, gin.H{"status": "error", "error": "Invalid state"})
+	oauthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	if !oauthEnabled {
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "OAuth is not enabled"})
+		return
+	}
+	provider := oauth.CurrentProvider()
+	if provider == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "OAuth provider is not configured"})
 		return
 	}
 
-	// 取出服务端记录的意图：没有记录说明不是我们发起的授权，直接拒绝。
-	intent, ok := takeOAuthState(state)
-	if !ok {
-		c.JSON(400, gin.H{"status": "error", "error": "Invalid state"})
+	// 严格常量时间校验 state，防止跨站 CSRF / 账号绑定劫持
+	queryState := c.Query("state")
+	if state == "" || queryState == "" || len(state) != len(queryState) || subtle.ConstantTimeCompare([]byte(state), []byte(queryState)) != 1 {
+		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Invalid state"})
 		return
 	}
 
+	// 一次性消费服务端绑定意图（由 POST /api/admin/oauth2/bind 注册）
+	bindUserUUID, isBinding := oauth.ConsumeBindingState(state)
+	if !isBinding {
+		if intent, ok := takeOAuthState(state); !ok || intent.Kind != oauthIntentLogin {
+			api.RespondError(c, http.StatusBadRequest, "Invalid state")
+			return
+		}
+	}
+
+	providerName := provider.GetName()
 	queries := make(map[string]string)
 	for key, values := range c.Request.URL.Query() {
 		if len(values) > 0 {
 			queries[key] = values[0]
 		}
 	}
-	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, utils.GetCallbackURL(c))
+	oidcUser, err := provider.OnCallback(c, state, queries, utils.GetCallbackURL(c))
 	if err != nil {
-		c.JSON(500, gin.H{"status": "error", "error": "Failed to get user info: " + err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "Failed to get user info: " + err.Error()})
 		return
 	}
 
-	// ID作为SSO ID
-	sso_id := fmt.Sprintf("%s_%s", providerName, oidcUser.UserId)
+	// ID 作为 SSO ID
+	ssoID := fmt.Sprintf("%s_%s", providerName, oidcUser.UserId)
 
-	// 绑定流程：意图来自服务端记录，并且当前会话必须仍是这个账号。
-	if intent.Kind == oauthIntentBind {
+	if isBinding {
 		session, _ := c.Cookie("session_token")
-		account, err := accounts.GetUserBySession(session)
-		if err != nil || account.UUID != intent.UserUUID {
-			c.JSON(400, gin.H{"status": "error", "message": "Binding failed"})
+		user, err := accounts.GetUserBySession(session)
+		if err != nil || user.UUID != bindUserUUID {
+			c.JSON(http.StatusForbidden, gin.H{"status": "error", "message": "Binding failed"})
 			return
 		}
-		if err := accounts.BindingExternalAccount(account.UUID, sso_id); err != nil {
-			c.JSON(500, gin.H{"status": "error", "message": "Binding failed"})
+		if user.SSOID != "" {
+			c.JSON(http.StatusConflict, gin.H{"status": "error", "message": "External account is already bound"})
+			return
+		}
+		if err := accounts.BindingExternalAccount(user.UUID, ssoID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Binding failed"})
 			return
 		}
 		auditlog.Log(
 			c.ClientIP(),
-			account.UUID,
-			fmt.Sprintf("Bound external account (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(account.Username, account.UUID), providerName, sso_id),
+			user.UUID,
+			fmt.Sprintf("Bound external account (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(user.Username, user.UUID), providerName, ssoID),
 			"login",
 		)
-		c.Redirect(302, "/admin/dashboard")
+		c.Redirect(http.StatusFound, "/admin/account")
 		return
 	}
 
-	// 尝试获取用户
-	user, err := accounts.GetUserBySSO(sso_id)
+	// OAuth 登录流程
+	user, err := accounts.GetUserBySSO(ssoID)
 	if err != nil {
 		auditlog.Log(
 			c.ClientIP(),
 			"",
-			fmt.Sprintf("OAuth login failed: provider=%s, sso_id=%s, reason=account not bound", providerName, sso_id),
+			fmt.Sprintf("OAuth login failed: provider=%s, sso_id=%s, reason=account not bound", providerName, ssoID),
 			"warn",
 		)
-		c.JSON(401, gin.H{
+		c.JSON(http.StatusUnauthorized, gin.H{
 			"status":  "error",
 			"message": "please log in and bind your external account first.",
 		})
 		return
 	}
 
-	// 启用 TOTP 的账号必须再走一步验证码，否则第三方账号被控制就等于绕过了 2FA。
+	// 账号已启用 2FA：不直接签发会话，转入短时 OAuth 2FA 验证步骤
 	if user.TwoFactor != "" {
-		startPendingOAuth2FA(c, user.UUID)
+		pendingToken := oauth.CreatePending2FA(oauth.Pending2FA{
+			UserUUID:     user.UUID,
+			Username:     user.Username,
+			ProviderName: providerName,
+			SSOID:        ssoID,
+			CreatedAt:    time.Now().UTC(),
+		})
+		setOAuthCookie(c, oauth2FACookieName, pendingToken, int(oauth.Pending2FATTL.Seconds()))
+		auditlog.Log(
+			c.ClientIP(),
+			user.UUID,
+			fmt.Sprintf("OAuth login awaiting 2FA: user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(user.Username, user.UUID), providerName, ssoID),
+			"login",
+		)
+		c.Redirect(http.StatusFound, "/admin/login?oauth_2fa=1")
 		return
 	}
 
-	// 创建会话
+	// 未启用 2FA：创建会话
 	session, err := accounts.CreateSession(user.UUID, sessionCookieMaxAge, c.Request.UserAgent(), c.ClientIP(), "oauth")
 	if err != nil {
-		c.JSON(500, gin.H{"status": "error", "message": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
 
-	// 设置cookie并返回
 	setSessionCookie(c, session, sessionCookieMaxAge)
 	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
-	msg := fmt.Sprintf("Logged in (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(user.Username, user.UUID), providerName, sso_id)
+	msg := fmt.Sprintf("Logged in (OAuth): user=%s, provider=%s, sso_id=%s, 2fa=false", auditlog.FormatUser(user.Username, user.UUID), providerName, ssoID)
 	if ua != "" {
 		msg += ", ua=" + ua
 	}
 	auditlog.Log(c.ClientIP(), user.UUID, msg, "login")
-	c.Redirect(302, "/admin/dashboard")
+	c.Redirect(http.StatusFound, "/admin/dashboard")
+}
+
+// GET /api/oauth/2fa/status
+func OAuth2FAStatus(c *gin.Context) {
+	token, _ := c.Cookie(oauth2FACookieName)
+	pending, ok := oauth.GetPending2FA(token)
+	if !ok {
+		if token != "" {
+			setOAuthCookie(c, oauth2FACookieName, "", -1)
+		}
+		api.RespondSuccess(c, gin.H{"pending": false})
+		return
+	}
+	api.RespondSuccess(c, gin.H{
+		"pending":  true,
+		"username": pending.Username,
+		"provider": pending.ProviderName,
+	})
+}
+
+// DELETE /api/oauth/2fa
+func CancelOAuth2FA(c *gin.Context) {
+	if token, err := c.Cookie(oauth2FACookieName); err == nil && token != "" {
+		oauth.DeletePending2FA(token)
+	}
+	setOAuthCookie(c, oauth2FACookieName, "", -1)
+	api.RespondSuccess(c, nil)
+}
+
+// POST /api/oauth/2fa
+func VerifyOAuth2FA(c *gin.Context) {
+	token, _ := c.Cookie(oauth2FACookieName)
+	form := c.ContentType() == "application/x-www-form-urlencoded"
+	pending, ok := oauth.ReservePending2FA(token)
+	if !ok {
+		setOAuthCookie(c, oauth2FACookieName, "", -1)
+		if form {
+			renderOAuth2FAForm(c, http.StatusBadRequest, "This login attempt has expired. Please sign in again.")
+			return
+		}
+		api.RespondError(c, http.StatusUnauthorized, "OAuth 2FA session expired. Please sign in again.")
+		return
+	}
+
+	oauthEnabled, _ := config.GetAs[bool](config.OAuthEnabledKey, false)
+	if !oauthEnabled {
+		oauth.DeletePending2FA(token)
+		setOAuthCookie(c, oauth2FACookieName, "", -1)
+		api.RespondError(c, http.StatusForbidden, "OAuth is not enabled")
+		return
+	}
+
+	var req struct {
+		TwoFa        string `json:"2fa_code"`
+		RecoveryCode string `json:"recovery_code"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	if form {
+		req.TwoFa = c.PostForm("code")
+	} else if err := c.ShouldBindJSON(&req); err != nil {
+		api.RespondError(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		return
+	}
+
+	twoFaInput := strings.TrimSpace(req.TwoFa)
+	if twoFaInput == "" {
+		twoFaInput = strings.TrimSpace(req.RecoveryCode)
+	}
+	if twoFaInput == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"status":       "error",
+			"message":      "2FA code is required",
+			"requires_2fa": true,
+		})
+		return
+	}
+
+	user, err := accounts.GetUserByUUID(pending.UserUUID)
+	if err != nil || user.TwoFactor == "" || user.SSOID != pending.SSOID {
+		oauth.DeletePending2FA(token)
+		setOAuthCookie(c, oauth2FACookieName, "", -1)
+		api.RespondError(c, http.StatusUnauthorized, "OAuth account binding is no longer valid. Please sign in again.")
+		return
+	}
+
+	clientIP := c.ClientIP()
+	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
+	userLabel := auditlog.FormatUser(user.Username, user.UUID)
+
+	res, verifyErr := oauth2FAVerify(user.UUID, twoFaInput, accounts.Verify2FAOptions{
+		AllowRecoveryCode: true,
+		PreventReplay:     true,
+		CheckRateLimit:    true,
+		ClientIP:          clientIP,
+	})
+	if verifyErr != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to verify 2FA: "+verifyErr.Error())
+		return
+	}
+	if !res.Valid && pending.Attempts >= oauth.Pending2FAMaxAttempts {
+		oauth.DeletePending2FA(token)
+		setOAuthCookie(c, oauth2FACookieName, "", -1)
+	}
+	if res.RateLimited {
+		msg := fmt.Sprintf("Login failed (OAuth): user=%s, provider=%s, reason=2FA rate limited", userLabel, pending.ProviderName)
+		if ua != "" {
+			msg += ", ua=" + ua
+		}
+		auditlog.Log(clientIP, user.UUID, msg, "warn")
+		c.Header("Retry-After", strconv.Itoa(res.RetryAfterSeconds))
+		api.RespondError(c, http.StatusTooManyRequests, fmt.Sprintf("Too many failed 2FA attempts. Try again in %d seconds.", res.RetryAfterSeconds))
+		return
+	}
+	if res.Replayed {
+		msg := fmt.Sprintf("Login failed (OAuth): user=%s, provider=%s, reason=replayed 2FA code", userLabel, pending.ProviderName)
+		if ua != "" {
+			msg += ", ua=" + ua
+		}
+		auditlog.Log(clientIP, user.UUID, msg, "warn")
+		api.RespondError(c, http.StatusUnauthorized, "This 2FA code has already been used. Please wait for the next code.")
+		return
+	}
+	if !res.Valid {
+		msg := fmt.Sprintf("Login failed (OAuth): user=%s, provider=%s, reason=invalid 2FA code", userLabel, pending.ProviderName)
+		if ua != "" {
+			msg += ", ua=" + ua
+		}
+		auditlog.Log(clientIP, user.UUID, msg, "warn")
+		if form {
+			renderOAuth2FAForm(c, http.StatusBadRequest, "Invalid 2FA code.")
+			return
+		}
+		api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
+		return
+	}
+
+	if !oauth.ConsumePending2FA(token) {
+		api.RespondError(c, http.StatusUnauthorized, "OAuth 2FA session expired. Please sign in again.")
+		return
+	}
+	setOAuthCookie(c, oauth2FACookieName, "", -1)
+
+	session, err := accounts.CreateSession(user.UUID, sessionCookieMaxAge, c.Request.UserAgent(), clientIP, "oauth")
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to create session: "+err.Error())
+		return
+	}
+	if res.Method == "totp" {
+		accounts.GrantStepUp(session, user.UUID, clientIP)
+	}
+	setSessionCookie(c, session, sessionCookieMaxAge)
+
+	msg := fmt.Sprintf("Logged in (OAuth): user=%s, provider=%s, sso_id=%s, 2fa=%s", userLabel, pending.ProviderName, pending.SSOID, res.Method)
+	if res.Method == "recovery_code" {
+		msg += fmt.Sprintf(", recovery_codes_remaining=%d", res.RecoveryRemaining)
+	}
+	if ua != "" {
+		msg += ", ua=" + ua
+	}
+	auditlog.Log(clientIP, user.UUID, msg, "login")
+
+	if form {
+		c.Redirect(http.StatusFound, "/admin/dashboard")
+		return
+	}
+	resp := gin.H{}
+	if res.Method == "recovery_code" {
+		resp["recovery_code_used"] = true
+		resp["recovery_codes_remaining"] = res.RecoveryRemaining
+	}
+	api.RespondSuccess(c, resp)
 }

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -90,24 +91,28 @@ func TestV2BasicInfoCannotOverwriteAdministrativeFields(t *testing.T) {
 		_ = db.Where("uuid = ?", clientUUID).Delete(&models.Client{}).Error
 	})
 
-	resp := handleV2RPC(clientUUID, v2.Request{
+	raw, err := json.Marshal(map[string]interface{}{
+		"info": map[string]interface{}{
+			"os":            "Linux",
+			"mem_total":     float64(2048),
+			"expired_at":    "2099-01-01T00:00:00Z",
+			"traffic_limit": float64(0),
+			"token":         "attacker-token",
+			"hidden":        false,
+			"name":          "pwned",
+			"price":         float64(0),
+			"group":         "vip",
+			"weight":        float64(999),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := handleV2RPC(clientUUID, inboundV2Request{
 		JSONRPC: v2.Version,
 		Method:  v2.MethodAgentBasicInfo,
-		Params: map[string]interface{}{
-			"info": map[string]interface{}{
-				"os":            "Linux",
-				"mem_total":     float64(2048),
-				"expired_at":    "2099-01-01T00:00:00Z",
-				"traffic_limit": float64(0),
-				"token":         "attacker-token",
-				"hidden":        false,
-				"name":          "pwned",
-				"price":         float64(0),
-				"group":         "vip",
-				"weight":        float64(999),
-			},
-		},
-		ID: "basic-info-whitelist",
+		Params:  raw,
+		ID:      "basic-info-whitelist",
 	}, false, false)
 	if resp.Error != nil {
 		t.Fatalf("v2 basic info failed: %+v", resp.Error)

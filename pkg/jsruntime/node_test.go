@@ -244,7 +244,7 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 	url := server.URL
 	server.Close()
 
-	var output bytes.Buffer
+	output := make(consoleReports, 1)
 	runtime, err := New(`
 		function sendMessage(url) {
 			return new Promise((resolve) => {
@@ -252,7 +252,7 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 				request.on("close", () => resolve(true));
 			});
 		}
-	`, Options{NodeJS: true, BaseDir: t.TempDir(), Console: &output, Timeout: 3 * time.Second})
+	`, Options{NodeJS: true, BaseDir: t.TempDir(), Console: output, Timeout: 3 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,9 +260,8 @@ func TestHTTPClientRequestErrorWithoutListenerStillCloses(t *testing.T) {
 	if err := runtime.Call("sendMessage", url); err != nil {
 		t.Fatalf("request close did not fire after connection failure: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond)
-	if !strings.Contains(output.String(), "setTimeout callback failed") {
-		t.Fatalf("unhandled request error was not surfaced: %s", output.String())
+	if report := output.next(t); !strings.Contains(report, "setTimeout callback failed") {
+		t.Fatalf("unhandled request error was not surfaced: %s", report)
 	}
 }
 
@@ -676,6 +675,34 @@ func TestChildProcessPermissionAndExecution(t *testing.T) {
 	}
 }
 
+func TestSpawnDrainsBothStreamsBeforeClose(t *testing.T) {
+	rt, err := New(`
+		function verify(command, env) {
+			return new Promise((resolve, reject) => {
+				const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env });
+				let out = 0, err = 0;
+				child.stdout.on("data", chunk => out += chunk.length);
+				child.stderr.on("data", chunk => err += chunk.length);
+				child.on("error", reject);
+				child.on("close", code => {
+					if (code !== 0 || out !== 131073 || err !== 131075) {
+						reject(new Error(JSON.stringify({ code, out, err })));
+					} else {
+						resolve(true);
+					}
+				});
+			});
+		}
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if err := rt.Call("verify", os.Args[0], childHelperEnvironment("both-streams")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestChildProcessOutputLimitAndExitCode(t *testing.T) {
 	jsRuntime, err := New(`
 		function execFile(command, environment, maxBuffer) {
@@ -925,6 +952,10 @@ func TestNodeChildProcessHelper(t *testing.T) {
 	switch os.Getenv(childHelperModeEnvironment) {
 	case "":
 		return
+	case "both-streams":
+		_, _ = io.WriteString(os.Stdout, strings.Repeat("o", 131073))
+		_, _ = io.WriteString(os.Stderr, strings.Repeat("e", 131075))
+		os.Exit(0)
 	case "output":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", 4096))
 		os.Exit(0)
@@ -938,5 +969,53 @@ func TestNodeChildProcessHelper(t *testing.T) {
 		os.Exit(0)
 	default:
 		os.Exit(2)
+	}
+}
+
+func TestNodeWriteFileModeWithEncodingAndOptions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file mode bits are not enforced on Windows")
+	}
+	baseDir := t.TempDir()
+	rt, err := New(`
+		async function verify() {
+			const fs = require("node:fs");
+			fs.writeFileSync("sync-utf8.txt", "a", "utf8");
+			fs.appendFileSync("append-utf8.txt", "b", "utf8");
+			await fs.promises.writeFile("async-utf8.txt", "c", "utf8");
+			await fs.promises.appendFile("async-append-utf8.txt", "d", "utf8");
+			fs.writeFileSync("explicit-num.txt", "e", { encoding: "utf8", mode: 0o600 });
+			fs.writeFileSync("explicit-octal.txt", "f", { mode: "0600" });
+			fs.writeFileSync("invalid-mode.txt", "g", { mode: "invalid" });
+			return true;
+		}
+	`, Options{NodeJS: true, BaseDir: baseDir, Console: io.Discard, Timeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+
+	if err := rt.Call("verify"); err != nil {
+		t.Fatalf("verify failed: %v", err)
+	}
+
+	for _, name := range []string{"sync-utf8.txt", "append-utf8.txt", "async-utf8.txt", "async-append-utf8.txt", "invalid-mode.txt"} {
+		info, err := os.Stat(filepath.Join(baseDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		perm := info.Mode().Perm()
+		if perm&0o600 != 0o600 {
+			t.Fatalf("%s created with unreadable mode %04o", name, perm)
+		}
+	}
+	for _, name := range []string{"explicit-num.txt", "explicit-octal.txt"} {
+		info, err := os.Stat(filepath.Join(baseDir, name))
+		if err != nil {
+			t.Fatalf("stat %s: %v", name, err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("%s mode = %04o, want 0600", name, perm)
+		}
 	}
 }
